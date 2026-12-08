@@ -3,7 +3,10 @@ import test from "node:test"
 
 import {
   isSafeRenewalIdentifier,
+  decideActivity,
   decideSubscriptionSync,
+  initialActivity,
+  isPosStatusInactive,
   normalizePosValidUntil,
   simsOwnsValidUntil,
 } from "./subscription-sync.ts"
@@ -39,6 +42,7 @@ function existing(
     lastExtendedAt: null,
     posValidUntil: "2026-10-15 00:00:00.000",
     isActive: true,
+    inactiveBy: null,
     ...overrides,
   }
 }
@@ -268,4 +272,62 @@ test("identifiers that would break a scope key are refused", () => {
   assert.equal(isSafeRenewalIdentifier("104|42"), false)
   assert.equal(isSafeRenewalIdentifier(" "), false)
   assert.equal(isSafeRenewalIdentifier(null), false)
+})
+
+// ---------------------------------------------------------------------------
+// POS status to is_active (migration 046)
+// ---------------------------------------------------------------------------
+
+test("treats only explicit closed statuses as inactive, case and space aside", () => {
+  for (const status of ["Inactive", "inactive", " CLOSED ", "Disabled", "deactivated", "Terminated", "0"]) {
+    assert.equal(isPosStatusInactive(status), true, status)
+  }
+  for (const status of ["Active", "1", "ALMOST EXPIRY", "Freeze", "", null, undefined]) {
+    assert.equal(isPosStatusInactive(status), false, String(status))
+  }
+})
+
+test("switches an active outlet off when POS reports it closed, marked as the sync's doing", () => {
+  const decision = decideSubscriptionSync(snapshot({ status: "Inactive" }), existing({ status: "Active" }))
+  assert.equal(decision.action, "update")
+  assert.ok(decision.action === "update")
+  assert.equal(decision.changes.isActive, false)
+  assert.equal(decision.changes.inactiveBy, "pos")
+})
+
+test("switches an outlet the sync closed back on when POS reopens it", () => {
+  assert.deepEqual(decideActivity("Active", { isActive: false, inactiveBy: "pos" }), {
+    isActive: true,
+    inactiveBy: null,
+  })
+})
+
+test("never switches back on an outlet a person switched off", () => {
+  assert.deepEqual(decideActivity("Active", { isActive: false, inactiveBy: "staff" }), {})
+  const decision = decideSubscriptionSync(
+    snapshot({ status: "Active" }),
+    existing({ isActive: false, inactiveBy: "staff" })
+  )
+  assert.equal(decision.action, "unchanged")
+})
+
+test("never switches back on an outlet switched off by a direct write that left no marker", () => {
+  // An import or a hand edit that set is_active = 0 without inactive_by.
+  assert.deepEqual(decideActivity("Active", { isActive: false, inactiveBy: null }), {})
+})
+
+test("leaves an active outlet alone while POS reports an open or unknown status", () => {
+  assert.deepEqual(decideActivity("Active", { isActive: true, inactiveBy: null }), {})
+  assert.deepEqual(decideActivity(null, { isActive: true, inactiveBy: null }), {})
+  assert.deepEqual(decideActivity("Freeze", { isActive: true, inactiveBy: null }), {})
+})
+
+test("does not touch a staff-off outlet when POS also reports it closed", () => {
+  assert.deepEqual(decideActivity("Closed", { isActive: false, inactiveBy: "staff" }), {})
+})
+
+test("starts an outlet POS already reports closed switched off", () => {
+  assert.deepEqual(initialActivity("Closed"), { isActive: false, inactiveBy: "pos" })
+  assert.deepEqual(initialActivity("Active"), { isActive: true, inactiveBy: null })
+  assert.deepEqual(initialActivity(null), { isActive: true, inactiveBy: null })
 })

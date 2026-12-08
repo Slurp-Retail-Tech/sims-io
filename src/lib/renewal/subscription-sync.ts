@@ -24,10 +24,46 @@
  * Identity fields -- names, status, central id -- are always refreshed from
  * POS. SIMS has no claim on those.
  *
+ * `is_active` follows the POS status one way only (migration 046). A status
+ * POS uses for a closed outlet switches the subscription off, recorded as
+ * `inactive_by = 'pos'`, and the sync switches it back on when POS reports
+ * it open again. An outlet switched off by a person (`'staff'`), or by
+ * anything else that wrote `is_active = 0` without saying so, is never
+ * switched back on by the sync. See `isPosStatusInactive` for the mapping.
+ *
  * Pure and runtime-free so it can be unit-tested under `node --test`.
  */
 
 export type ValidUntilSource = "pos_seed" | "sims_extension" | "manual"
+
+/** Who switched a subscription off: the POS sync, or a person. */
+export type InactiveBy = "pos" | "staff"
+
+/**
+ * POS outlet statuses that mean the outlet is closed.
+ *
+ * `merchant_outlets.status` is whatever the POS payload's `status`, `state`,
+ * `lifecycle` or `status_code` held (`mapStatus` in merchant-import-mapping.ts):
+ * numeric 1 and 0 arrive as "Active" and "Inactive", anything else as the
+ * text POS sent. No list of POS status values exists, so only the explicit
+ * closed words below switch an outlet off; every other value, blank included,
+ * leaves it active. Compared trimmed and case-insensitive.
+ */
+export const POS_INACTIVE_STATUSES = [
+  "inactive",
+  "closed",
+  "disabled",
+  "deactivated",
+  "terminated",
+  "0",
+] as const
+
+export function isPosStatusInactive(status: string | null | undefined): boolean {
+  if (typeof status !== "string") {
+    return false
+  }
+  return (POS_INACTIVE_STATUSES as readonly string[]).includes(status.trim().toLowerCase())
+}
 
 /** One outlet as the POS import sees it, with `validUntil` already normalized. */
 export type PosOutletSnapshot = {
@@ -53,6 +89,8 @@ export type ExistingSubscription = {
   /** Last value the import reported. Drift detection only, never authoritative. */
   posValidUntil: string | null
   isActive: boolean
+  /** Who set `isActive` false; null while active or when unknown. */
+  inactiveBy: InactiveBy | null
 }
 
 /** POS is ahead of the date SIMS extended to: a renewal happened elsewhere. */
@@ -73,6 +111,7 @@ export type SubscriptionChanges = {
   validUntilSource?: ValidUntilSource
   posValidUntil?: string | null
   isActive?: boolean
+  inactiveBy?: InactiveBy | null
 }
 
 export type SyncDecision =
@@ -185,6 +224,8 @@ export function decideSubscriptionSync(
     changes.posValidUntil = snapshot.validUntil
   }
 
+  Object.assign(changes, decideActivity(snapshot.status, existing))
+
   let drift: ValidUntilDrift | null = null
 
   if (simsOwnsValidUntil(existing)) {
@@ -212,6 +253,33 @@ export function decideSubscriptionSync(
   }
 
   return { action: "update", id: existing.id, changes, drift }
+}
+
+/**
+ * The `is_active` change the POS status calls for, if any.
+ *
+ * Switches an active outlet off when POS reports it closed, and back on only
+ * when the sync itself switched it off. A person's decision is never undone.
+ */
+export function decideActivity(
+  posStatus: string | null,
+  existing: Pick<ExistingSubscription, "isActive" | "inactiveBy">
+): Pick<SubscriptionChanges, "isActive" | "inactiveBy"> {
+  const closedInPos = isPosStatusInactive(posStatus)
+  if (existing.isActive && closedInPos) {
+    return { isActive: false, inactiveBy: "pos" }
+  }
+  if (!existing.isActive && !closedInPos && existing.inactiveBy === "pos") {
+    return { isActive: true, inactiveBy: null }
+  }
+  return {}
+}
+
+/** Whether an outlet seen for the first time starts switched off. */
+export function initialActivity(posStatus: string | null): { isActive: boolean; inactiveBy: InactiveBy | null } {
+  return isPosStatusInactive(posStatus)
+    ? { isActive: false, inactiveBy: "pos" }
+    : { isActive: true, inactiveBy: null }
 }
 
 /**
