@@ -40,7 +40,7 @@ export type Profile = {
   state: string | null
   postcode: string | null
   country: string | null
-  source: "bukku" | "manual"
+  source: "bukku" | "manual" | "renewal_book"
   matchStatus: "auto" | "confirmed" | "manual"
   updatedAt: string | null
 }
@@ -119,7 +119,7 @@ export function ProfileDialog({
   const [documentType, setDocumentType] = React.useState(defaultDocument)
   const [agent, setAgent] = React.useState(salesAgent ?? "")
   const [savingAgent, setSavingAgent] = React.useState(false)
-  const [mode, setMode] = React.useState<Mode>(profile?.source === "manual" ? "manual" : "bukku")
+  const [mode, setMode] = React.useState<Mode>(profile && profile.source !== "bukku" ? "manual" : "bukku")
   const [draft, setDraft] = React.useState<ManualDraft>(() => toDraft(profile, companyName))
   const [query, setQuery] = React.useState("")
   const [hits, setHits] = React.useState<ContactHit[]>([])

@@ -51,6 +51,7 @@ export const BILLING_PROFILE_HELP = {
   auto: "Matched by the importer: exactly one Bukku contact fits this franchise's name or email. Confirm it once checked.",
   confirmed: "Linked to a Bukku contact by a person. A new import refreshes its details.",
   manual: "Entered by hand. Imports never overwrite it.",
+  book: "Written by the renewal book import. The next book import refreshes it; a Bukku import with exactly one matching contact replaces it; editing it by hand keeps it.",
   review: "Several Bukku contacts could be this franchise. Pick the right one.",
   missing: "No billing profile. Documents print the company name alone, with no SSM or TIN.",
 } as const

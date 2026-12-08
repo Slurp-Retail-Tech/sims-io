@@ -54,6 +54,13 @@ const accessRouteMappings: { prefix: string; accessKeys: string[] }[] = [
     accessKeys: ["/renewal-retention/plans/manage"],
   },
   { prefix: "/renewal-retention/plans", accessKeys: ["/renewal-retention/plans"] },
+  // Renewal book import: opened by the plan manage key, because its dry run
+  // shows what a plan manager may already change. Committing needs three more
+  // keys on top, checked in book-import-access.ts.
+  {
+    prefix: "/renewal-retention/import",
+    accessKeys: ["/renewal-retention/plans/manage"],
+  },
   // Designating a contact as renewal PIC is a renewal decision recorded on a
   // contact, so it needs this in addition to the Contacts key. Someone who may
   // edit the directory is not thereby entitled to redirect an invoice.

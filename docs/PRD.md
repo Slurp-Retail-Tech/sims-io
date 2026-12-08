@@ -85,6 +85,12 @@ Implemented in the current app:
 * Renewal messages open with a general greeting — every reminder, receipt and payer email starts "Dear Valued Merchant," instead of the PIC's name, and names the document as a proforma or a quotation. The WhatsApp templates are re-submitted to Meta as `_v2` (`renewal_reminder_first_v2`, `_second_v2`, `_final_v2`, `renewal_payment_receipt_v2`) and must be approved before outbound dispatch is switched on.
 * Renewal tooltips — invoice and renewal states, billing-profile statuses, headline figures on Overview and Analytics, Actions Required reasons, and every manual action on an invoice (including why a disabled one is disabled) explain themselves on hover.
 * Bukku export in Bukku's own import layout — the monthly file is the "Invoices (Credit Sales) – Extended Mode – MY" template column for column, matched to the customer by Bukku Contact Code (falling back to Legal Name), with the income account, tax code and MyInvois classification code set in Renewal Settings.
+* Renewal book import: **Renewal → Import** loads Finance's renewal book in one pass.
+  - What it loads: plan and agreed price per outlet or franchise, renewal PIC and CCs, billing profile, ship-to address, reseller billing, and outlet status (Closed, Switched System, Discontinued and MIA outlets are switched off; Freeze outlets go on a billing hold). It never switches an outlet on.
+  - How it runs: staff run a dry run first, then commit. Rows that cannot be matched to a SIMS outlet are reported, never guessed. Expiry dates are only compared, never written.
+  - Prices outside the approval threshold wait for approval, unless someone with the approve key approves them on commit; the confirmation lists each one with catalog price, agreed price and variance.
+  - What staff set in SIMS wins: prices, renewal PICs, an outlet switched on by hand, and hand-entered, Bukku-linked or confirmed billing profiles (only their empty fields are filled). Each disagreement is reported on its row.
+  - Re-running the same book changes nothing, and every commit is recorded row by row.
 
 Partially implemented or still preview-only:
 

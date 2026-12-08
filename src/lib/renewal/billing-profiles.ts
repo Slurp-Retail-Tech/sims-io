@@ -26,7 +26,8 @@ import type { BillToDetails, IssuedAs } from "./document-content.ts"
 
 export type BillingProfile = BillToSnapshot & {
   franchiseId: string
-  source: "bukku" | "manual"
+  /** 'renewal_book': written by the renewal book import, which a Bukku match or a person replaces. */
+  source: "bukku" | "manual" | "renewal_book"
   matchStatus: "auto" | "confirmed" | "manual"
   updatedAt: string | null
 }
@@ -80,7 +81,7 @@ type ProfileRow = RowDataPacket & {
   billing_state: string | null
   billing_postcode: string | null
   billing_country: string | null
-  source: "bukku" | "manual"
+  source: "bukku" | "manual" | "renewal_book"
   match_status: "auto" | "confirmed" | "manual"
   updated_at: string | null
 }
@@ -431,7 +432,10 @@ export async function importBukkuContacts(
     }
 
     for (const match of matches) {
-      if (profiles.has(match.franchiseId)) {
+      // A profile the renewal book import wrote gives way to an exact Bukku
+      // match: Bukku is finance's record. Any other profile stays.
+      const existing = profiles.get(match.franchiseId)
+      if (existing && (existing.source !== "renewal_book" || match.status !== "matched")) {
         continue
       }
       if (match.status === "matched") {
