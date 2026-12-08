@@ -46,6 +46,9 @@ const PAGE_SIZE = 100
 
 /** Where a franchise stands, for the pill and the filter. */
 function standing(row: Row): { filter: Exclude<Filter, "all">; label: string; tone: Tone; help: string } {
+  if (row.profile?.source === "renewal_book" && row.profile.matchStatus === "auto") {
+    return { filter: "matched", label: "From renewal book", tone: "blue", help: BILLING_PROFILE_HELP.book }
+  }
   if (row.profile) {
     switch (row.profile.matchStatus) {
       case "auto":
