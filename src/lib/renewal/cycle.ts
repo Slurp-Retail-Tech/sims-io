@@ -57,6 +57,7 @@ import { reminderTypeForNight } from "./dispatch-plan.ts"
 import { sweepLapsedProformas } from "./lapse.ts"
 import { loadAssignmentsForFranchise } from "./plans.ts"
 import {
+  chooseInvoiceTerm,
   resolvePlanForOutlet,
   resolvePriceForLine,
 } from "./plan-resolution.ts"
@@ -99,6 +100,8 @@ export type CycleOutcome = {
   subscriptionsSkipped: number
   /** Active, in-scope outlets with no expiry date (`missing_valid_until`). */
   subscriptionsMissingExpiry: number
+  /** Outlets invoiced yearly although their assignment defaults to 6 months (agreed price). */
+  termsOverruledToYearly: number
   mode: CycleMode
 }
 
@@ -153,6 +156,7 @@ export async function runRenewalCycle(
     remindersQueued: 0,
     subscriptionsSkipped: 0,
     subscriptionsMissingExpiry: 0,
+    termsOverruledToYearly: 0,
     mode,
   }
 
@@ -519,6 +523,14 @@ async function processFranchise(context: {
       plans,
       settings,
       block,
+      onTermOverruled: (note) => {
+        outcome.termsOverruledToYearly += 1
+        log.info("Invoice term overruled to 1 year", {
+          franchiseId,
+          outletId: subscription.outletId,
+          reason: note,
+        })
+      },
     })
 
     await checkOutletAddressable({
@@ -857,6 +869,8 @@ async function resolveOutletPrice(context: {
   plans: Map<string, PlanRecord>
   settings: Awaited<ReturnType<typeof loadRenewalSettings>>
   block: (reason: ActionReason, detail: string) => Promise<void>
+  /** Told when the invoice term overrules the assignment's default; see `chooseInvoiceTerm`. */
+  onTermOverruled?: (note: string) => void
 }): Promise<PricedOutlet | null> {
   const { subscription, assignments, plans, settings, block } = context
 
@@ -894,7 +908,11 @@ async function resolveOutletPrice(context: {
     return null
   }
 
-  const term = assignment.defaultBillingPlan ?? settings.defaultBillingPlan
+  // An agreed price is yearly-only, whatever the assignment's default says.
+  const { term, note } = chooseInvoiceTerm(assignment, settings.defaultBillingPlan)
+  if (note && context.onTermOverruled) {
+    context.onTermOverruled(note)
+  }
   const price = resolvePriceForLine({
     plan,
     assignment,

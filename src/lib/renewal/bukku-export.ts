@@ -151,10 +151,13 @@ export function invoiceHeading(lines: readonly ExportableLine[]): string {
 }
 
 /**
- * The Item Description: the line's PDF heading by default, or the format set
- * in Renewal Settings, composed from {heading}, {plan}, {outlet}, {period},
- * {oid} and {term}.
+ * The Item Description: by default the line's PDF heading and the period it
+ * covers (`{heading} · {period}`), as the manual proforma carries both, or
+ * the format set in Renewal Settings, composed from {heading}, {plan},
+ * {outlet}, {period}, {oid} and {term}.
  */
+export const DEFAULT_ITEM_DESCRIPTION = "{heading} · {period}"
+
 export function describeLine(format: string | null, line: ExportableLine): string {
   const start = line.previousValidUntil?.slice(0, 10) ?? null
   const period = start
@@ -168,7 +171,7 @@ export function describeLine(format: string | null, line: ExportableLine): strin
     term: line.billingPlan === "annually" ? "1 year" : "6 months",
     heading: lineHeading(line),
   }
-  const template = format?.trim() || "{heading}"
+  const template = format?.trim() || DEFAULT_ITEM_DESCRIPTION
   return template.replace(/\{([a-zA-Z]+)\}/g, (match, name: string) =>
     name in values ? values[name] : match
   )

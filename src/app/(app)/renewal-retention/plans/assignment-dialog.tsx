@@ -475,7 +475,9 @@ export function AssignmentDialog({
                 </SelectContent>
               </Select>
               <p className="text-muted-foreground text-xs">
-                The term the proforma opens on. The merchant can still switch.
+                {hasOverride
+                  ? "An agreed price renews for 1 year only, so the proforma is always 1 year whatever is chosen here."
+                  : "The term the proforma opens on. The merchant can still switch."}
               </p>
             </div>
 

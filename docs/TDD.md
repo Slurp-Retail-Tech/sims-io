@@ -1582,7 +1582,8 @@ line carries tax) and `Classification Code` come from
 `bukku_classification_code` (migration 040). `Title` is the PDF heading
 (`buildDocTitle`: `(RN) FRANCHISE @ OUTLET - SLURP! PLAN LICENSE RENEWAL
 (TERM)`, or `@ N OUTLETS` for a grouped invoice), and `Item Description` is
-the same heading for that row's outlet unless
+the same heading for that row's outlet followed by the period it covers
+(`{heading} · {period}`, `DEFAULT_ITEM_DESCRIPTION`) unless
 `renewal_settings.bukku_description_format` is set (tokens `{heading}`,
 `{plan}`, `{outlet}`, `{period}`, `{oid}`, `{term}`). `Payment Term` and
 `Field:sales_agent` come from the invoice's `document_meta_json` snapshot,
@@ -1599,6 +1600,19 @@ ones included; only `cancelled` and `superseded` are left out
 (`NOT_RAISED_STATUSES` / `isRaisedInvoice` in `metrics.ts`, which the Overview
 SQL reads too). Drafts stay drafts until someone clicks Issue, but their link,
 reminders and payment work, so excluding them undercounted the funnel.
+
+**Agreed prices are yearly-only.** An outlet whose assignment carries an
+override on either term (an agreed price) is offered and invoiced on 1 year
+only; catalog-priced outlets keep both terms (owner decision, 8 Dec 2026).
+`isYearlyOnly` / `yearlyOnlyRefusal` / `chooseInvoiceTerm` in
+`plan-resolution.ts` carry the rule: `availableTerms` drops six months, so the
+`/renew` term picker and every grouped invoice with one such line are
+yearly-only; `repriceInvoiceForTerm` and `applyTermChange` refuse six months
+with `yearly_only`; manual renewal refuses it per outlet; and the cycle
+invoices yearly even when the assignment defaults to six months, logging why
+("Invoice term overruled to 1 year") and counting `termsOverruledToYearly`.
+The Renewal List projects the same term. Six-month agreed prices stay in the
+data but no longer price anything.
 
 **Amount mismatch recovery.** A gateway payment that does not match the
 invoice marks the session `paid`, leaves the invoice `payment_pending`, and

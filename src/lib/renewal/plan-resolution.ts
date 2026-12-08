@@ -127,12 +127,54 @@ export function hasOverride(assignment: AssignmentRecord): boolean {
 }
 
 /**
+ * True where the outlet has an agreed price: an assignment override on either
+ * term. Such an outlet is offered the yearly term only (owner decision,
+ * 8 Dec 2026): the agreed price is a yearly deal, and pricing six months from
+ * the catalog beside it (RM 650 for six months against RM 600 agreed for a
+ * year, rehearsal O2) makes no sense. Catalog-priced outlets keep both terms.
+ */
+export function isYearlyOnly(assignment: AssignmentRecord | null): boolean {
+  return assignment !== null && hasOverride(assignment)
+}
+
+/** Why a term is refused for an outlet with an agreed price, or null when it is not. */
+export function yearlyOnlyRefusal(assignment: AssignmentRecord | null, term: BillingTerm): string | null {
+  return term === "bi_annually" && isYearlyOnly(assignment)
+    ? "It has an agreed price, which is offered on the 1-year term only."
+    : null
+}
+
+export type InvoiceTermChoice = {
+  term: BillingTerm
+  /** Set when the assignment's default term was overruled; the reason, for the run log. */
+  note: string | null
+}
+
+/**
+ * The term the nightly cycle invoices an outlet on: the assignment's default,
+ * else the module default, except that an outlet with an agreed price is
+ * always invoiced yearly. When that overrules a six-month default, `note`
+ * says why.
+ */
+export function chooseInvoiceTerm(assignment: AssignmentRecord, fallback: BillingTerm): InvoiceTermChoice {
+  const wanted = assignment.defaultBillingPlan ?? fallback
+  if (wanted === "bi_annually" && isYearlyOnly(assignment)) {
+    return {
+      term: "annually",
+      note: `Invoiced on 1 year instead of the assignment's 6-month default: assignment ${assignment.id} has an agreed price, and agreed prices are offered on the yearly term only.`,
+    }
+  }
+  return { term: wanted, note: null }
+}
+
+/**
  * Terms the merchant may actually be offered on the renewal page.
  *
  * A plan created with only an annual price does not offer six months, so the
  * switcher must not present a term that would resolve to no amount. The
  * assignment's override counts: a plan with no bi-annual catalog price but a
- * bi-annual override on the assignment does offer that term.
+ * bi-annual override on the assignment does offer that term. An outlet with
+ * an agreed price is offered the yearly term only (see `isYearlyOnly`).
  */
 export function availableTerms(
   plan: PlanRecord,
@@ -140,6 +182,7 @@ export function availableTerms(
 ): BillingTerm[] {
   const terms: BillingTerm[] = []
   for (const term of ["annually", "bi_annually"] as const) {
+    if (yearlyOnlyRefusal(assignment, term)) continue
     const override = assignment ? assignmentOverrideForTerm(assignment, term) : null
     if (override !== null || catalogPriceForTerm(plan, term) !== null) {
       terms.push(term)

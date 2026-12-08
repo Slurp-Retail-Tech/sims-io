@@ -74,6 +74,25 @@ test("prices an approved override beyond the threshold", () => {
   assert.equal(priced.line.priceSource, "assignment_override")
 })
 
+test("an outlet with an agreed price is raised on 1 year only; a catalog-priced one keeps six months", () => {
+  const bothTerms = new Map([["p1", { ...plan, priceBiAnnuallyMinor: 65000 }]])
+  const agreed = { ...assignment, overridePriceAnnuallyMinor: 110000 }
+  const sixMonths = priceOutletForTerm({ subscription, assignments: [agreed], plans: bothTerms, term: "bi_annually", thresholdPercent: 15 })
+  assert.deepEqual(sixMonths, { ok: false, reason: "It has an agreed price, which is offered on the 1-year term only." })
+  const yearly = priceOutletForTerm({ subscription, assignments: [agreed], plans: bothTerms, term: "annually", thresholdPercent: 15 })
+  assert.ok(yearly.ok)
+  assert.equal(yearly.line.effectiveAmountMinor, 110000)
+
+  // A grouped document prices every outlet on its term, so one agreed outlet
+  // keeps the whole group off six months; the catalog outlet alone is fine.
+  const outletAgreed = { ...agreed, id: "a2", scope: "outlet" as const, outletId: "24133" }
+  const other = { ...subscription, outletSubscriptionId: "2", outletId: "24133" }
+  const group = [subscription, other].map((entry) =>
+    priceOutletForTerm({ subscription: entry, assignments: [assignment, outletAgreed], plans: bothTerms, term: "bi_annually", thresholdPercent: 15 })
+  )
+  assert.deepEqual(group.map((entry) => entry.ok), [true, false])
+})
+
 test("refuses a rejected override", () => {
   const rejected = { ...assignment, overridePriceAnnuallyMinor: 60000, approvalStatus: "rejected" as const }
   const priced = priceOutletForTerm({ subscription, assignments: [rejected], plans, term: "annually", thresholdPercent: 15 })

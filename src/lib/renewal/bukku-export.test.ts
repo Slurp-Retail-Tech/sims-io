@@ -3,6 +3,7 @@ import test from "node:test"
 
 import {
   BUKKU_INVOICE_COLUMNS,
+  DEFAULT_ITEM_DESCRIPTION,
   buildBukkuRows,
   buildBukkuSheet,
   bukkuDate,
@@ -54,7 +55,7 @@ test("one row per line in the template's columns, dates as DD/MM/YYYY", () => {
   assert.equal(row["Due Date (D) (5)"], "12/09/2026")
   assert.equal(row["Account (10) *"], "5000")
   // The heading the PDF prints, franchise @ outlet.
-  assert.equal(row["Item Description *"], "(RN) KOPITIAM SENTRAL @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)")
+  assert.equal(row["Item Description *"], "(RN) KOPITIAM SENTRAL @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (YEARLY) · 2026-09-28 to 2027-09-28")
   assert.equal(row["Unit Price *"], "2400.00")
   assert.equal(row["Classification Code (16)"], "022")
   assert.equal(row["Field:outlet_id"], "22201")
@@ -89,8 +90,8 @@ test("a grouped invoice is one row per outlet, titled with the outlet count", ()
   assert.ok(rows.every((row) => row.Title === "(RN) KOPITIAM SENTRAL @ 2 OUTLETS - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)"))
   // Each row names its own outlet, as each line of the grouped PDF does.
   assert.deepEqual(rows.map((row) => row["Item Description *"]), [
-    "(RN) KOPITIAM SENTRAL @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)",
-    "(RN) KOPITIAM SENTRAL @ BANGSAR - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)",
+    "(RN) KOPITIAM SENTRAL @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (YEARLY) · 2026-09-28 to 2027-09-28",
+    "(RN) KOPITIAM SENTRAL @ BANGSAR - SLURP! PREMIUM LICENSE RENEWAL (YEARLY) · 2026-09-28 to 2027-09-28",
   ])
   assert.deepEqual(rows.map((row) => row["Field:outlet_id"]), ["22201", "22202"])
 })
@@ -159,7 +160,10 @@ test("bukkuDate reads the date literally", () => {
 })
 
 test("the description is the line heading by default, or follows the configured format", () => {
-  assert.equal(describeLine(null, line), "(RN) KOPITIAM SENTRAL @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)")
+  // Heading and period by default, as the manual proforma carries both.
+  assert.equal(describeLine(null, line), "(RN) KOPITIAM SENTRAL @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (YEARLY) · 2026-09-28 to 2027-09-28")
+  assert.equal(describeLine(null, line), describeLine(DEFAULT_ITEM_DESCRIPTION, line))
+  assert.equal(describeLine("{heading}", line), "(RN) KOPITIAM SENTRAL @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)")
   assert.equal(describeLine("  ", line), describeLine(null, line))
   assert.equal(
     describeLine("{plan} · {outlet} · {period}", line),

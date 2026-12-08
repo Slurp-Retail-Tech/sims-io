@@ -456,7 +456,7 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
               </div>
               {field("sessionExpiryMinutes", "Payment session expiry (minutes)", "CommercePay expiredInMinutes. 1440 is a day", { inputMode: "numeric" })}
               {field("receiptPollCeilingSeconds", "Receipt page wait (seconds)", "How long the page waits for the payment to confirm before promising the documents by email. 10 to 600", { inputMode: "numeric" })}
-              {field("bukkuDescriptionFormat", "Bukku line description", "Blank uses the document heading. Or compose from {heading}, {plan}, {outlet} and {period}", { className: "h-8 w-44 shrink-0" })}
+              {field("bukkuDescriptionFormat", "Bukku line description", "Blank uses the document heading and period. Or compose from {heading}, {plan}, {outlet} and {period}", { className: "h-8 w-44 shrink-0" })}
               {field("bukkuAccountCode", "Bukku income account", "The account code every exported line is booked to. Bukku requires one", { className: "h-8 w-28 shrink-0" })}
               {field("bukkuTaxCode", "Bukku tax code", "Named on lines only while the tax rate is above 0", { className: "h-8 w-28 shrink-0" })}
               {field("bukkuClassificationCode", "MyInvois classification", "Classification code on every line, e.g. 022 for Others", { className: "h-8 w-28 shrink-0" })}
