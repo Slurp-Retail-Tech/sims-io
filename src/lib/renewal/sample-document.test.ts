@@ -62,15 +62,16 @@ test("the sample prints made-up SSM and TIN under Bill To, so the preview shows 
   assert.ok(content.billTo.lines.includes("TIN C00000000000"))
 })
 
-test("the sample shows the PIC, the outlet address, the Disc column and a discount", () => {
+test("the sample shows the PIC, the outlet addresses and an agreed price", () => {
   const content = buildDocumentContent(buildSampleDocumentSource("proforma", { taxRatePercent: 0, today: "2026-10-22" }))
   assert.ok(content.billTo.lines.includes("Sample PIC"))
   assert.ok(content.billTo.lines.includes("012-345 6789"))
-  assert.ok(content.shipTo.lines.includes("Sample Outlet One: 101, Jalan Sampel 1, Taman Contoh, 50000 Kuala Lumpur"))
-  assert.equal(content.discountVisible, true)
+  // Grouped: the count is in Ship To, each outlet and its address on its line.
+  assert.equal(content.shipTo.name, "2 outlets (see items)")
+  assert.ok(content.lines[0].address?.includes("101, Jalan Sampel 1"))
+  assert.ok(content.lines[1].address?.includes("202, Jalan Sampel 2"))
   assert.equal(content.lines[1].unitPrice, "RM 1,000.00")
-  assert.equal(content.lines[1].discount, "RM 200.00")
-  assert.equal(content.lines[0].discount, "RM 0.00")
+  assert.equal(content.lines[1].amount, "RM 1,000.00")
 })
 
 test("the sample carries the payment term, sales agent and bank remarks it is given, and nothing when they are blank", () => {

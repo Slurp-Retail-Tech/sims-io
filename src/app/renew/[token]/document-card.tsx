@@ -28,7 +28,6 @@ export function RenewalDocumentCard({
   shipTo,
   docTitle,
   lines,
-  discountVisible,
   subtotal,
   taxVisible,
   taxLabel,
@@ -46,8 +45,6 @@ export function RenewalDocumentCard({
   shipTo: { name: string; lines: readonly string[] }
   docTitle: string
   lines: DocumentLineRow[]
-  /** A Disc column, printed only when a line carries a discount. */
-  discountVisible: boolean
   subtotal: string
   taxVisible: boolean
   taxLabel: string
@@ -60,14 +57,7 @@ export function RenewalDocumentCard({
   /** Buttons, notices or anything else appended after the terms block. */
   footer?: React.ReactNode
 }) {
-  // The grid gains a Disc column only on a document that has one, so the
-  // amounts stay aligned with their headings at every width.
-  const columns = cn(
-    "sm:grid sm:gap-2.5",
-    discountVisible
-      ? "sm:grid-cols-[1.75rem_minmax(0,1fr)_2rem_5rem_5rem_4.5rem]"
-      : "sm:grid-cols-[1.75rem_minmax(0,1fr)_2rem_5rem_5rem]"
-  )
+  const columns = "sm:grid sm:grid-cols-[1.75rem_minmax(0,1fr)_2rem_5rem_5rem] sm:gap-2.5"
 
   return (
     <Card>
@@ -121,7 +111,6 @@ export function RenewalDocumentCard({
           <span className="text-right">Qty</span>
           <span className="text-right">U/Price</span>
           <span className="text-right">Amt</span>
-          {discountVisible ? <span className="text-right">Disc</span> : null}
         </div>
         {lines.map((line) => (
           <div key={line.key} className="border-b py-3 text-[0.8125rem]">
@@ -134,10 +123,10 @@ export function RenewalDocumentCard({
                 <span className="shrink-0 tabular-nums">{line.amount}</span>
               </span>
               <span className="text-muted-foreground text-xs">{line.outlet}</span>
+              {line.address ? <span className="text-muted-foreground text-xs">{line.address}</span> : null}
               <span className="text-muted-foreground text-xs">{line.duration}</span>
               <span className="text-muted-foreground text-xs">
                 Qty {line.qty} · U/Price {line.unitPrice}
-                {discountVisible ? ` · Disc ${line.discount}` : ""}
               </span>
             </div>
             <div className={cn("hidden", columns)}>
@@ -145,14 +134,12 @@ export function RenewalDocumentCard({
               <span className="flex min-w-0 flex-col gap-0.5">
                 <span className="font-medium text-pretty">{line.description}</span>
                 <span className="text-muted-foreground text-xs">{line.outlet}</span>
+                {line.address ? <span className="text-muted-foreground text-xs">{line.address}</span> : null}
                 <span className="text-muted-foreground text-xs">{line.duration}</span>
               </span>
               <span className="text-right tabular-nums">{line.qty}</span>
               <span className="text-right tabular-nums whitespace-nowrap">{line.unitPrice}</span>
               <span className="text-right tabular-nums whitespace-nowrap">{line.amount}</span>
-              {discountVisible ? (
-                <span className="text-right tabular-nums whitespace-nowrap">{line.discount}</span>
-              ) : null}
             </div>
           </div>
         ))}
@@ -178,7 +165,7 @@ export function RenewalDocumentCard({
           <div className="mt-5 border-t pt-5">
             <div className="text-muted-foreground text-[11px] tracking-[0.05em] uppercase">Remarks</div>
             {remarksLines.map((line, index) => (
-              <p key={index} className="mt-1 text-xs text-pretty">
+              <p key={index} className="mt-1 text-xs break-words text-pretty">
                 {line}
               </p>
             ))}

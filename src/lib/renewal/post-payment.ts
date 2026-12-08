@@ -43,6 +43,7 @@ import {
   recordEvent,
 } from "./invoices.ts"
 import type { InvoiceItemRecord, InvoiceRecord } from "./invoices.ts"
+import { copyItemForTaxInvoice } from "./invoice-item-copy.ts"
 import { getTemplate, renderTemplate } from "./message-templates.ts"
 import { formatMinorForDisplay } from "./money.ts"
 import { allocateInvoiceNumber } from "./numbering.ts"
@@ -429,14 +430,15 @@ export async function ensureTaxInvoice(invoice: InvoiceRecord): Promise<InvoiceR
       const [result] = await connection.query<ResultSetHeader>(
         `INSERT INTO renewal_invoices
            (invoice_number, document_type, po_number, parent_invoice_id, franchise_id, company_name,
-            bill_to_json, group_key, is_grouped, contact_id, billing_plan_selected, term_months,
+            bill_to_json, document_meta_json, group_key, is_grouped, contact_id, billing_plan_selected, term_months,
             period_start, period_end, issue_date, due_date, currency_code,
             subtotal_amount, adjustment_amount, tax_rate, tax_amount, total_amount,
             payment_email, status, renewal_token, term_locked_at, paid_at, paid_via,
             cap_transaction_number, paid_session_id, paid_reference,
             extension_status, pos_push_status, payer_email_status)
-         VALUES (?, 'tax_invoice', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?,
-                 ?, ?, ?, ?, ?, ?, 'paid', NULL, NOW(3), ?, ?, ?, ?, ?,
+         VALUES (?, 'tax_invoice', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 NULL, ?, ?, ?, ?, ?, ?, ?,
+                 'paid', NULL, NOW(3), ?, ?, ?, ?, ?,
                  'not_applicable', 'not_applicable', 'not_applicable')`,
         [
           invoiceNumber,
@@ -445,8 +447,11 @@ export async function ensureTaxInvoice(invoice: InvoiceRecord): Promise<InvoiceR
           invoice.id,
           invoice.franchiseId,
           invoice.companyName,
-          // The tax invoice is billed to whoever the proforma was paid against.
+          // The tax invoice is billed to whoever the proforma was paid against,
+          // and carries the same heading facts: franchise, payment term, sales
+          // agent and bank remarks.
           invoice.billTo ? JSON.stringify(invoice.billTo) : null,
+          invoice.documentMeta ? JSON.stringify(invoice.documentMeta) : null,
           invoice.groupKey,
           invoice.isGrouped ? 1 : 0,
           invoice.contactId,
@@ -473,35 +478,41 @@ export async function ensureTaxInvoice(invoice: InvoiceRecord): Promise<InvoiceR
 
       let sortOrder = 0
       for (const item of items) {
+        const copy = copyItemForTaxInvoice(item, {
+          franchiseId: invoice.franchiseId,
+          taxRatePercent: invoice.taxRatePercent,
+          sortOrder,
+        })
         await connection.query<ResultSetHeader>(
           `INSERT INTO renewal_invoice_items
              (invoice_id, outlet_subscription_id, franchise_id, outlet_id, central_id,
-              outlet_name, plan_id, assignment_id, license_plan, billing_plan,
+              outlet_name, ship_to_address, plan_id, assignment_id, license_plan, billing_plan,
               catalog_amount, effective_amount, adjustment_amount, price_source,
               cycle_override_amount, line_amount, tax_rate, previous_valid_until,
               new_valid_until, sort_order)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             taxInvoiceId,
-            item.outletSubscriptionId,
-            invoice.franchiseId,
-            item.outletId,
-            item.centralId,
-            item.outletName,
-            item.planId,
-            item.assignmentId,
-            item.licensePlan,
-            item.billingPlan,
-            minorToDecimal(item.catalogAmountMinor),
-            minorToDecimal(item.effectiveAmountMinor),
-            minorToDecimal(item.adjustmentAmountMinor),
-            item.priceSource,
-            minorToDecimal(item.cycleOverrideMinor),
-            minorToDecimal(item.effectiveAmountMinor),
-            invoice.taxRatePercent.toFixed(2),
-            item.previousValidUntil,
-            item.newValidUntil,
-            sortOrder,
+            copy.outletSubscriptionId,
+            copy.franchiseId,
+            copy.outletId,
+            copy.centralId,
+            copy.outletName,
+            copy.shipToAddress,
+            copy.planId,
+            copy.assignmentId,
+            copy.licensePlan,
+            copy.billingPlan,
+            minorToDecimal(copy.catalogAmountMinor),
+            minorToDecimal(copy.effectiveAmountMinor),
+            minorToDecimal(copy.adjustmentAmountMinor),
+            copy.priceSource,
+            minorToDecimal(copy.cycleOverrideMinor),
+            minorToDecimal(copy.lineAmountMinor),
+            copy.taxRatePercent,
+            copy.previousValidUntil,
+            copy.newValidUntil,
+            copy.sortOrder,
           ]
         )
         sortOrder += 1

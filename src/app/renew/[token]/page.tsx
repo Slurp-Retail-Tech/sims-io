@@ -18,7 +18,6 @@ import { cn } from "@/lib/utils"
 import { RenewalDocumentCard, RENEWAL_TERMS_LINES } from "./document-card"
 import {
   buildBillTo,
-  buildDiscountVisible,
   buildDocLines,
   buildDocTitle,
   buildDocTypeTitle,
@@ -169,6 +168,10 @@ export default function RenewalProformaPage() {
   const currentQuote = view.termQuotes.find((quote) => quote.term === view.term)
   const canPay = view.payability === "payable"
   const bankRemarks = buildRemarksLines(view)
+  // While payable the remarks sit under the pay button with the rest of the
+  // payment instructions; the document card carries them only when there is
+  // no button to pay with, so they never appear twice.
+  const cardRemarks = canPay ? [] : bankRemarks
 
   return (
     <PublicShell>
@@ -207,14 +210,13 @@ export default function RenewalProformaPage() {
         shipTo={buildShipTo(view)}
         docTitle={buildDocTitle(view)}
         lines={buildDocLines(view)}
-        discountVisible={buildDiscountVisible(view)}
         subtotal={money(view.totals.subtotalMinor, view.currencyCode)}
         taxVisible={view.taxRatePercent > 0}
         taxLabel={`SST ${view.taxRatePercent}% (exclusive)`}
         tax={money(view.totals.taxMinor, view.currencyCode)}
         totalLabel="Total due"
         total={money(view.totals.totalMinor, view.currencyCode)}
-        remarksLines={buildRemarksLines(view)}
+        remarksLines={cardRemarks}
         termsLines={RENEWAL_TERMS_LINES}
       />
 
@@ -325,7 +327,7 @@ export default function RenewalProformaPage() {
                 Paying by bank transfer
               </div>
               {bankRemarks.map((line, index) => (
-                <p key={index} className="mt-1 text-xs text-pretty">
+                <p key={index} className="mt-1 text-xs break-words text-pretty">
                   {line}
                 </p>
               ))}

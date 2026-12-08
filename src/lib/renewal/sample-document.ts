@@ -25,8 +25,8 @@ export const SAMPLE_PO_NUMBER = "PO-SAMPLE-001"
 /** One 1-year licence, as the catalog prices it, in sen. */
 const SAMPLE_LINE_MINOR = 120_000
 
-/** What the finance team takes off the second sample outlet: a made-up agreed price. */
-const SAMPLE_DISCOUNT_MINOR = 20_000
+/** The second sample outlet is on an agreed price below catalog, as many are. */
+const SAMPLE_AGREED_PRICE_MINOR = 100_000
 
 export function isSampleDocumentKind(value: string | null | undefined): value is SampleDocumentKind {
   return SAMPLE_DOCUMENT_KINDS.includes(value as SampleDocumentKind)
@@ -57,19 +57,20 @@ export function buildSampleDocumentSource(
   const periodEnd = addYears(expiry, 1)
   const paid = kind !== "proforma"
 
-  const secondAmount = SAMPLE_LINE_MINOR - SAMPLE_DISCOUNT_MINOR
+  const secondAmount = SAMPLE_AGREED_PRICE_MINOR
   const subtotalMinor = SAMPLE_LINE_MINOR + secondAmount
   const taxMinor = Math.round((subtotalMinor * options.taxRatePercent) / 100)
 
-  const line = (outletId: string, outletName: string, shipToAddress: string, discountMinor: number) => ({
+  const line = (outletId: string, outletName: string, shipToAddress: string, amountMinor: number) => ({
     outletId,
     outletName,
     licensePlan: "Sample Plan",
     previousValidUntil: expiry,
     newValidUntil: paid ? periodEnd : null,
     catalogMinor: SAMPLE_LINE_MINOR,
-    adjustmentMinor: discountMinor > 0 ? -discountMinor : 0,
-    amountMinor: SAMPLE_LINE_MINOR - discountMinor,
+    // The difference stays in the data; no document prints it.
+    adjustmentMinor: amountMinor - SAMPLE_LINE_MINOR,
+    amountMinor,
     shipToAddress,
   })
 
@@ -119,7 +120,7 @@ export function buildSampleDocumentSource(
     currencyCode: "MYR",
     lines: [
       line("SAMPLE-1", "Sample Outlet One", "101, Jalan Sampel 1\nTaman Contoh\n50000 Kuala Lumpur", 0),
-      line("SAMPLE-2", "Sample Outlet Two", "202, Jalan Sampel 2\nTaman Contoh\n50000 Kuala Lumpur", SAMPLE_DISCOUNT_MINOR),
+      line("SAMPLE-2", "Sample Outlet Two", "202, Jalan Sampel 2\nTaman Contoh\n50000 Kuala Lumpur", SAMPLE_AGREED_PRICE_MINOR),
     ],
     totals: {
       subtotalMinor,

@@ -136,7 +136,7 @@ export async function renderRenewalDocument(document: RenewalDocument): Promise<
   // --- Renewal title and line items -----------------------------------------
   writer.paragraph(content.docTitle, writer.left, { size: SIZE.body, bold: true })
   writer.moveDown(6)
-  drawLineItems(writer, content.lines, content.discountVisible)
+  drawLineItems(writer, content.lines)
 
   // --- Totals ----------------------------------------------------------------
   writer.moveDown(6)
@@ -258,22 +258,16 @@ function totalRow(writer: PdfWriter, label: string, value: string): void {
 
 /**
  * The line items, laid out like the page's table: a light uppercase header,
- * then per outlet the description in bold with its outlet and period beneath
- * in grey, and quantity, unit price and amount on the right. A Disc column
- * appears only when a line carries a discount. A row never splits across
- * pages; the header repeats on a new page.
+ * then per outlet the description in bold with its outlet, address (grouped
+ * invoices only) and period beneath in grey, and quantity, unit price and
+ * amount on the right. A row never splits across pages; the header repeats on
+ * a new page.
  */
-function drawLineItems(
-  writer: PdfWriter,
-  lines: readonly DocumentLineRow[],
-  discountVisible: boolean
-): void {
+function drawLineItems(writer: PdfWriter, lines: readonly DocumentLineRow[]): void {
   const noWidth = 20
   const qtyWidth = 26
-  const moneyWidth = 78
-  const discWidth = 62
-  const discRight = writer.right
-  const amountRight = discountVisible ? discRight - discWidth : discRight
+  const moneyWidth = 82
+  const amountRight = writer.right
   const priceRight = amountRight - moneyWidth
   const qtyRight = priceRight - moneyWidth
   const descX = writer.left + noWidth
@@ -287,9 +281,6 @@ function drawLineItems(
       ["U/PRICE", priceRight, moneyWidth],
       ["AMT", amountRight, moneyWidth],
     ]
-    if (discountVisible) {
-      columns.push(["DISC", discRight, discWidth])
-    }
     for (const [label, right, width] of columns) {
       writer.y = top
       writer.line(label, right - width, { size: SIZE.label, color: COLORS.muted, width, align: "right", lineHeight: SIZE.label * 1.9 })
@@ -305,7 +296,7 @@ function drawLineItems(
   const subLineHeight = SIZE.small * 1.45
 
   for (const line of lines) {
-    const subLines = [line.outlet, line.duration].filter((text): text is string => Boolean(text))
+    const subLines = [line.outlet, line.address, line.duration].filter((text): text is string => Boolean(text))
     const descLines = wrapText(line.description, writer.fonts.bold, SIZE.body, descWidth).length
     const subCount = subLines.reduce(
       (count, text) => count + wrapText(text, writer.fonts.regular, SIZE.small, descWidth).length,
@@ -328,15 +319,6 @@ function drawLineItems(
     ] as const) {
       writer.y = top
       writer.line(text, right - width, { size: SIZE.body, width, align: "right", lineHeight: descLineHeight })
-    }
-    if (discountVisible) {
-      writer.y = top
-      writer.line(line.discount, discRight - discWidth, {
-        size: SIZE.body,
-        width: discWidth,
-        align: "right",
-        lineHeight: descLineHeight,
-      })
     }
     writer.y = top
     writer.paragraph(line.description, descX, { size: SIZE.body, bold: true, width: descWidth, lineHeight: descLineHeight })

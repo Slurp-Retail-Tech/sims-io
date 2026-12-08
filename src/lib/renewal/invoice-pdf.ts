@@ -25,6 +25,9 @@ import { todayInAppZone } from "./app-date.ts"
 import { salesAgentForFranchise } from "./billing-profiles.ts"
 import { buildDocumentContent, documentLabel } from "./document-content.ts"
 import type { IssuedAs } from "./document-content.ts"
+import { buildDocumentMetaSnapshot } from "./document-meta.ts"
+import type { DocumentMetaSnapshot } from "./document-meta.ts"
+import type { RenewalSettings } from "./settings.ts"
 import {
   findTaxInvoiceForProforma,
   franchiseNameFor,
@@ -64,12 +67,37 @@ export function buildRenewalLink(renewalToken: string): string {
   return `${base}/renew/${renewalToken}`
 }
 
-/**
- * The "from" block on every document, from Renewal Settings with the
+/** The "from" block on every document, from Renewal Settings with the
  * `RENEWAL_SELLER_*` environment variables as a fallback. See `seller.ts`.
  */
 export function sellerBlockFor(settings: SellerSettings): RenewalDocument["seller"] {
   return buildSellerBlock(settings, process.env)
+}
+
+/**
+ * The heading facts a document prints: the snapshot taken when it was issued
+ * where there is one, and the live values only for rows that predate the
+ * snapshot (or for the sample preview). This is what keeps a paid document's
+ * page from changing when a setting or a merchant's name changes.
+ */
+async function documentFactsFor(
+  invoice: InvoiceRecord,
+  settings: RenewalSettings,
+  db: Queryable
+): Promise<DocumentMetaSnapshot> {
+  if (invoice.documentMeta) {
+    return invoice.documentMeta
+  }
+  const [franchiseName, salesAgent] = await Promise.all([
+    franchiseNameFor(invoice.franchiseId, db),
+    salesAgentForFranchise(invoice.franchiseId, settings.defaultSalesAgent, db),
+  ])
+  return buildDocumentMetaSnapshot({
+    franchiseName,
+    paymentTerm: settings.paymentTerm,
+    salesAgent,
+    bankTransferRemarks: settings.bankTransferRemarks,
+  })
 }
 
 export type DocumentOptions = {
@@ -264,12 +292,9 @@ export async function ensureInvoicePdf(
   }
 
   const [items, settings] = await Promise.all([loadInvoiceItems(invoiceId, db), loadRenewalSettings(db)])
-  // The heading names the franchise, the meta block names the payment term,
-  // and either the franchise's own sales agent or the module default.
-  const [franchiseName, salesAgent] = await Promise.all([
-    franchiseNameFor(invoice.franchiseId, db),
-    salesAgentForFranchise(invoice.franchiseId, settings.defaultSalesAgent, db),
-  ])
+  // The heading, payment term, sales agent and bank remarks as they were when
+  // this document was issued.
+  const facts = await documentFactsFor(invoice, settings, db)
   // A tax invoice cites the proforma it settles and the payment that settled it.
   const parent =
     invoice.documentType === "tax_invoice" && invoice.parentInvoiceId
@@ -278,10 +303,10 @@ export async function ensureInvoicePdf(
   const document = buildProformaDocument(invoice, items, {
     payLink: invoice.renewalToken ? buildRenewalLink(invoice.renewalToken) : null,
     seller: sellerBlockFor(settings),
-    franchiseName,
-    paymentTerm: settings.paymentTerm,
-    salesAgent,
-    bankTransferRemarks: settings.bankTransferRemarks,
+    franchiseName: facts.franchiseName,
+    paymentTerm: facts.paymentTerm,
+    salesAgent: facts.salesAgent,
+    bankTransferRemarks: facts.bankTransferRemarks,
     proformaNumber: parent?.invoiceNumber ?? null,
     parentIssuedAs: parent?.issuedAs ?? null,
     paymentReference: invoice.documentType === "tax_invoice" ? paymentReferenceOf(invoice) : null,
@@ -343,17 +368,14 @@ export async function ensureReceiptPdf(
     findTaxInvoiceForProforma(invoiceId, db),
     loadRenewalSettings(db),
   ])
-  const [franchiseName, salesAgent] = await Promise.all([
-    franchiseNameFor(invoice.franchiseId, db),
-    salesAgentForFranchise(invoice.franchiseId, settings.defaultSalesAgent, db),
-  ])
+  const facts = await documentFactsFor(invoice, settings, db)
   const document = buildProformaDocument(invoice, items, {
     payLink: null,
     seller: sellerBlockFor(settings),
-    franchiseName,
-    paymentTerm: settings.paymentTerm,
-    salesAgent,
-    bankTransferRemarks: settings.bankTransferRemarks,
+    franchiseName: facts.franchiseName,
+    paymentTerm: facts.paymentTerm,
+    salesAgent: facts.salesAgent,
+    bankTransferRemarks: facts.bankTransferRemarks,
     kind: "receipt",
     taxInvoiceNumber: taxInvoice?.invoiceNumber ?? null,
     paymentReference: paymentReferenceOf(invoice),

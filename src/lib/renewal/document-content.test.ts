@@ -68,7 +68,6 @@ test("a proforma reads as the page shows it", () => {
   assert.equal(content.total, "RM 1,200.00")
   assert.equal(content.totalLabel, "Total due")
   assert.equal(content.taxVisible, false)
-  assert.equal(content.discountVisible, false)
   assert.deepEqual(content.remarksLines, [])
   assert.equal(content.termsLines, RENEWAL_TERMS_LINES)
 })
@@ -85,7 +84,7 @@ test("the heading names the franchise and the outlet, not the billing entity", (
   assert.match(legacy.docTitle, /^\(RN\) TEH TARIK HOUSE HOLDINGS SDN BHD @ /)
 })
 
-test("a grouped proforma heads with the outlet count and names every outlet on Ship To", () => {
+test("a grouped proforma heads with the outlet count, and each line carries its own outlet and address", () => {
   const content = buildDocumentContent({
     ...base,
     isGrouped: true,
@@ -105,9 +104,37 @@ test("a grouped proforma heads with the outlet count and names every outlet on S
     content.docTitle,
     "(RN) TEH TARIK HOUSE @ 2 OUTLETS - SLURP! ESSENTIAL LICENSE RENEWAL (YEARLY)"
   )
-  assert.equal(content.shipTo.name, "Outlet Name: 2 outlets")
-  assert.ok(content.shipTo.lines.includes("Teh Tarik House, Bangsar · Teh Tarik House, Subang"))
-  assert.ok(content.shipTo.lines.includes("Teh Tarik House, Subang: 8, Jalan Contoh 4, 47500 Subang Jaya"))
+  // The grouped block counts the outlets rather than repeating all of them:
+  // their names and addresses are on the lines themselves.
+  assert.equal(content.shipTo.name, "2 outlets (see items)")
+  assert.deepEqual(content.shipTo.lines, ["FID 11007"])
+  assert.equal(content.lines[0].address, "12, Jalan Contoh 3, Taman Sampel, 50480 Kuala Lumpur")
+  assert.equal(content.lines[1].address, "8, Jalan Contoh 4, 47500 Subang Jaya")
+})
+
+test("a grouped Ship To does not grow with the number of outlets", () => {
+  const lines = Array.from({ length: 20 }, (_, index) => ({
+    ...base.lines[0],
+    outletId: String(index + 1),
+    outletName: `Outlet ${index + 1}, Contoh`,
+    shipToAddress: `${index + 1}, Jalan Sampel ${index + 1}\nTaman Contoh\n50000 Kuala Lumpur`,
+  }))
+  const content = buildDocumentContent({
+    ...base,
+    isGrouped: true,
+    outletCount: 20,
+    lines,
+    totals: { subtotalMinor: 120000 * 20, taxRatePercent: 0, taxMinor: 0, totalMinor: 120000 * 20 },
+  })
+  assert.equal(content.shipTo.name, "20 outlets (see items)")
+  assert.deepEqual(content.shipTo.lines, ["FID 11007"])
+  assert.ok(content.lines.every((line) => line.address?.includes("50000 Kuala Lumpur")))
+})
+
+test("a single-outlet document leaves the address to Ship To, not to the line", () => {
+  const content = buildDocumentContent(base)
+  assert.equal(content.lines[0].address, null)
+  assert.ok(content.shipTo.lines.includes("12, Jalan Contoh 3"))
 })
 
 test("a franchise whose outlets are on different plans heads without a plan name", () => {
@@ -181,17 +208,19 @@ test("a receipt does not carry bank transfer remarks: the payment is already mad
   assert.deepEqual(content.remarksLines, [])
 })
 
-test("an agreed price is the unit price, and a discount only adds a Disc column when there is one", () => {
-  const discounted = buildDocumentContent({
+test("the agreed price is the unit price and the amount, with no Disc column", () => {
+  const agreed = buildDocumentContent({
     ...base,
     lines: [{ ...base.lines[0], catalogMinor: 120000, adjustmentMinor: -20000, amountMinor: 100000 }],
     totals: { subtotalMinor: 100000, taxRatePercent: 0, taxMinor: 0, totalMinor: 100000 },
   })
-  assert.equal(discounted.discountVisible, true)
-  assert.equal(discounted.lines[0].unitPrice, "RM 1,000.00")
-  assert.equal(discounted.lines[0].amount, "RM 1,000.00")
-  assert.equal(discounted.lines[0].discount, "RM 200.00")
-  assert.equal(discounted.total, "RM 1,000.00")
+  // The catalog price and the difference stay in the data (staff reports,
+  // Bukku) but never reach the merchant as a second figure to subtract.
+  assert.equal(agreed.lines[0].unitPrice, "RM 1,000.00")
+  assert.equal(agreed.lines[0].amount, "RM 1,000.00")
+  assert.equal(agreed.total, "RM 1,000.00")
+  assert.ok(!("discount" in agreed.lines[0]))
+  assert.ok(!("discountVisible" in agreed))
 })
 
 test("a six-month renewal is titled HALF-YEARLY", () => {

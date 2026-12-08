@@ -1732,11 +1732,23 @@ To, and bank transfer details. SIMS now prints the same, from migration 047.
   `outlet_subscriptions.ship_to_address` (045), snapshotted onto
   `renewal_invoice_items.ship_to_address` when the document is created. A
   missing address (or an item issued before 047) simply omits the lines. A
-  grouped invoice names every outlet and its address.
+  grouped invoice prints `<n> outlets (see items)` and the FID, and each line
+  carries its own outlet name and address beneath the description: twenty
+  outlets with addresses used to bury the table pages deep.
+  `copyItemForTaxInvoice` (`invoice-item-copy.ts`, pure) is the one place a
+  proforma line is copied onto its tax invoice, so the address, the plan and
+  the amounts cannot drift apart between the two documents.
 - The line's U/Price is the price actually charged (the agreed price), and Amt
   equals it. The catalog price and the adjustment stay in
-  `renewal_invoice_items`; a **Disc** column appears only when a line carries a
-  discount, and nothing prints "catalog minus adjustment".
+  `renewal_invoice_items`, in staff reports and in the Bukku export; no
+  merchant document prints a second figure, and there is no Disc column.
+- The heading facts are snapshotted when the document is created:
+  `renewal_invoices.document_meta_json` (`document-meta.ts`) holds the
+  franchise name, payment term, sales agent and bank remarks, and the tax
+  invoice copies it with `bill_to_json`. Rendering prefers the snapshot, so a
+  later settings or merchant change cannot rewrite the merchant's page or the
+  PDF of a document already issued; rows issued before the column existed hold
+  NULL and render from the live values, as they did then.
 - Bank transfer details print as a **Remarks** block beside the online **How to
   pay** block on the proforma (and a quotation), and under the pay button on
   `/renew/{token}` while the renewal is payable. A receipt or tax invoice
@@ -1748,7 +1760,7 @@ To, and bank transfer details. SIMS now prints the same, from migration 047.
 Renewal Settings opens a dialog with a toggle between a sample proforma, tax
 invoice and receipt (`sample-document.ts`: a made-up
 two-outlet renewal whose every name and number says SAMPLE, one outlet at an
-agreed price so the Disc column shows, with a PIC, outlet addresses, and the
+agreed price below catalog, with a PIC, outlet addresses, and the
 payment term, sales agent and bank remarks as typed) drawn by the
 merchant page's `RenewalDocumentCard`. The on-screen preview follows the form
 as it is typed, through `previewSellerBlock`, which applies `buildSellerBlock`'s

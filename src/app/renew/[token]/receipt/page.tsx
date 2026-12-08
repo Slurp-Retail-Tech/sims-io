@@ -10,7 +10,6 @@ import { Card, CardContent } from "@/components/ui/card"
 import { RenewalDocumentCard, RENEWAL_TERMS_LINES } from "../document-card"
 import {
   buildBillTo,
-  buildDiscountVisible,
   buildDocLines,
   buildDocTitle,
   buildReceiptDocMeta,
@@ -174,7 +173,7 @@ export default function RenewalReceiptPage() {
             shipTo={buildShipTo(view)}
             docTitle={buildDocTitle(view, "PAID")}
             lines={buildDocLines(view)}
-            discountVisible={buildDiscountVisible(view)}            subtotal={money(view.totals.subtotalMinor, view.currencyCode)}
+            subtotal={money(view.totals.subtotalMinor, view.currencyCode)}
             taxVisible={view.taxRatePercent > 0}
             taxLabel={`SST ${view.taxRatePercent}% (exclusive)`}
             tax={money(view.totals.taxMinor, view.currencyCode)}

@@ -120,12 +120,15 @@ export type DocumentLineRow = {
   no: string
   description: string
   outlet: string
+  /**
+   * The outlet's street address, printed under the description on a grouped
+   * invoice only: a single-outlet document prints it once, under Ship To.
+   */
+  address: string | null
   duration: string
   qty: string
   unitPrice: string
   amount: string
-  /** What came off the catalog price, shown only when the document has a Disc column. */
-  discount: string
 }
 
 export type DocumentContent = {
@@ -135,8 +138,6 @@ export type DocumentContent = {
   shipTo: { name: string; lines: string[] }
   docTitle: string
   lines: DocumentLineRow[]
-  /** A Disc column is printed only when at least one line carries a discount. */
-  discountVisible: boolean
   subtotal: string
   taxVisible: boolean
   taxLabel: string
@@ -328,13 +329,12 @@ export function buildShipTo(source: DocumentSource): { name: string; lines: stri
   const outletName = (line: DocumentSourceLine): string => line.outletName ?? `Outlet ${line.outletId}`
 
   if (source.isGrouped && source.lines.length > 1) {
-    const addresses = source.lines
-      .map((line) => ({ name: outletName(line), lines: printedAddressLines(line.shipToAddress) }))
-      .filter((entry) => entry.lines.length > 0)
-      .map((entry) => `${entry.name}: ${entry.lines.join(", ")}`)
+    // Every outlet already names itself, and gives its own address, on its
+    // line below. Repeating twenty of them here buried the line items pages
+    // deep, so the grouped block only counts them.
     return {
-      name: `Outlet Name: ${source.outletCount} outlets`,
-      lines: [source.lines.map(outletName).join(" · "), ...addresses, `FID ${source.franchiseId}`],
+      name: `${source.outletCount} outlets (see items)`,
+      lines: [`FID ${source.franchiseId}`],
     }
   }
 
@@ -374,27 +374,28 @@ export function buildDocTitle(source: DocumentSource, suffix?: string): string {
 
 export function buildDocLines(source: DocumentSource): DocumentLineRow[] {
   const term = termDocLabel(source.term)
+  // A single-outlet document prints its address once, under Ship To; a
+  // grouped one prints each outlet's address on its own line.
+  const addressOnLine = source.isGrouped && source.lines.length > 1
   return source.lines.map((line, index) => {
     const plan = (line.licensePlan ?? "SLURP").toUpperCase()
     // Before the licence is extended the line has no new expiry yet; the
     // invoice's projected period end is the date the term selector shows.
     const periodEnd = line.newValidUntil ?? source.periodEnd
+    const address = addressOnLine ? printedAddressLines(line.shipToAddress).join(", ") : ""
     return {
       key: line.outletId,
       no: String(index + 1),
       description: `(RN) SLURP! ${plan} LICENSE RENEWAL (${term})`,
       outlet: `${(line.outletName ?? `OUTLET ${line.outletId}`).toUpperCase()} · OID ${line.outletId}`,
+      address: address || null,
       duration: `SUBSCRIPTION DURATION: ${docPeriod(line.previousValidUntil, periodEnd)}`,
       qty: "1",
       // The price actually charged, which is the agreed price. The catalog
-      // price and the difference stay in the data; the document no longer
-      // prints "catalog minus adjustment".
+      // price and the difference stay in the data; no document prints
+      // "catalog minus adjustment" any more.
       unitPrice: docMoney(line.amountMinor, source.currencyCode),
       amount: docMoney(line.amountMinor, source.currencyCode),
-      discount:
-        line.adjustmentMinor < 0
-          ? docMoney(-line.adjustmentMinor, source.currencyCode)
-          : docMoney(0, source.currencyCode),
     }
   })
 }
@@ -476,15 +477,13 @@ export function bankRemarkLines(text: string | null | undefined): string[] {
 /** The whole document, in reading order. */
 export function buildDocumentContent(source: DocumentSource): DocumentContent {
   const currency = source.currencyCode
-  const lines = buildDocLines(source)
   return {
     docTypeTitle: docTypeTitle(source),
     docMeta: buildDocMeta(source),
     billTo: buildBillTo(source),
     shipTo: buildShipTo(source),
     docTitle: buildDocTitle(source, source.kind === "proforma" ? undefined : "PAID"),
-    lines,
-    discountVisible: source.lines.some((line) => line.adjustmentMinor < 0),
+    lines: buildDocLines(source),
     subtotal: docMoney(source.totals.subtotalMinor, currency),
     taxVisible: source.totals.taxRatePercent > 0,
     taxLabel: `SST ${source.totals.taxRatePercent}% (exclusive)`,

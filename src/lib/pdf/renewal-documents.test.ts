@@ -164,6 +164,32 @@ test("a discounted, six-month document with bank remarks renders as one page", a
   assert.equal(parsed.getPageCount(), 1)
 })
 
+test("a grouped invoice carries each outlet's address on its line and stays on the pages the items need", async () => {
+  const lines = Array.from({ length: 20 }, (_, index) => ({
+    outletId: String(index + 1),
+    outletName: `Outlet ${index + 1}, Jalan Sampel`,
+    licensePlan: "premium",
+    previousValidUntil: "2026-10-02",
+    newValidUntil: null,
+    catalogMinor: 70000,
+    adjustmentMinor: -5000,
+    amountMinor: 65000,
+    shipToAddress: `${index + 1}, Jalan Sampel ${index + 1}\nTaman Contoh\n50480 Kuala Lumpur`,
+  }))
+  const bytes = await renderRenewalDocument(
+    document({
+      isGrouped: true,
+      outletCount: 20,
+      lines,
+      totals: { subtotalMinor: 65000 * 20, taxRatePercent: 0, taxMinor: 0, totalMinor: 65000 * 20 },
+    })
+  )
+  const parsed = await PDFDocument.load(bytes)
+  // Grouped Ship To no longer repeats twenty outlets and addresses above the
+  // table, so the pages come from the items alone.
+  assert.ok(parsed.getPageCount() <= 4, `expected at most 4 pages, got ${parsed.getPageCount()}`)
+})
+
 test("dates are read literally, never through the local timezone", () => {
   assert.equal(formatDocumentDate("2026-10-15"), "15 Oct 2026")
   assert.equal(formatDocumentDate("2026-10-15 00:30:00.000"), "15 Oct 2026")

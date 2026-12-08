@@ -20,6 +20,12 @@
 -- The item table rather than the invoice table because a grouped invoice
 -- carries one line per outlet, each with its own address.
 --
+-- renewal_invoices.document_meta_json snapshots the heading facts at issue:
+-- the franchise name, the payment term, the sales agent and the bank transfer
+-- remarks. Without it a later settings or merchant change rewrote the
+-- merchant's page for a document that had already gone out. Rows from before
+-- this migration hold NULL and render from the live values as they did then.
+--
 -- Forward-only and idempotent: every ALTER is guarded through
 -- information_schema so a re-run is a no-op.
 
@@ -77,6 +83,16 @@ BEGIN
   ) THEN
     ALTER TABLE renewal_invoice_items
       ADD COLUMN ship_to_address TEXT DEFAULT NULL AFTER outlet_name;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = 'renewal_invoices'
+      AND COLUMN_NAME = 'document_meta_json'
+  ) THEN
+    ALTER TABLE renewal_invoices
+      ADD COLUMN document_meta_json JSON DEFAULT NULL AFTER bill_to_json;
   END IF;
 END$$
 

@@ -76,11 +76,6 @@ export function buildDocLines(view: PublicInvoice): DocumentLineRow[] {
   return contentDocLines(documentSourceFor(view))
 }
 
-/** Whether the document carries a Disc column: only when something came off the price. */
-export function buildDiscountVisible(view: PublicInvoice): boolean {
-  return view.lines.some((line) => line.adjustmentMinor < 0)
-}
-
 /** The bank transfer remarks printed on the document; empty when none are set. */
 export function buildRemarksLines(view: PublicInvoice): string[] {
   return bankRemarkLines(view.bankTransferRemarks)

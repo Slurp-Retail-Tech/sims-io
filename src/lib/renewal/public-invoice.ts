@@ -19,6 +19,7 @@ import { createLogger } from "../logger.ts"
 import { salesAgentForFranchise } from "./billing-profiles.ts"
 import { detailsOf } from "./bill-to.ts"
 import type { BillToDetails, IssuedAs } from "./document-content.ts"
+import { buildDocumentMetaSnapshot } from "./document-meta.ts"
 import { addDays } from "./invoice-build.ts"
 import type { InvoiceTotals } from "./invoice-build.ts"
 import { ensureInvoicePdf, sellerBlockFor } from "./invoice-pdf.ts"
@@ -187,8 +188,12 @@ async function loadInvoiceContext(
   ])
   const [lineContexts, franchiseName, salesAgent] = await Promise.all([
     loadLineContexts(invoice, items, db),
-    franchiseNameFor(invoice.franchiseId, db),
-    salesAgentForFranchise(invoice.franchiseId, settings.defaultSalesAgent, db),
+    // A snapshot is all the page prints, so the live reads are only for rows
+    // issued before the snapshot existed.
+    invoice.documentMeta ? Promise.resolve(null) : franchiseNameFor(invoice.franchiseId, db),
+    invoice.documentMeta
+      ? Promise.resolve(null)
+      : salesAgentForFranchise(invoice.franchiseId, settings.defaultSalesAgent, db),
   ])
   return { invoice, items, lineContexts, settings, franchiseName, salesAgent, taxInvoice }
 }
@@ -271,6 +276,17 @@ export function buildPublicView(
     }
   }
 
+  // The heading and meta facts as issued. Rows from before the snapshot fall
+  // back to the live values, exactly as they rendered then.
+  const facts =
+    invoice.documentMeta ??
+    buildDocumentMetaSnapshot({
+      franchiseName: loaded.franchiseName,
+      paymentTerm: settings.paymentTerm,
+      salesAgent: loaded.salesAgent,
+      bankTransferRemarks: settings.bankTransferRemarks,
+    })
+
   return {
     invoiceNumber: invoice.invoiceNumber,
     status: invoice.status,
@@ -291,14 +307,14 @@ export function buildPublicView(
     issuedAs: invoice.issuedAs,
     poNumber: invoice.poNumber,
     companyName: invoice.companyName,
-    franchiseName: loaded.franchiseName,
+    franchiseName: facts.franchiseName,
     billTo: detailsOf(invoice.billTo),
     franchiseId: invoice.franchiseId,
     issueDate: invoice.issueDate,
     dueDate: invoice.dueDate,
-    paymentTerm: settings.paymentTerm,
-    salesAgent: loaded.salesAgent,
-    bankTransferRemarks: settings.bankTransferRemarks,
+    paymentTerm: facts.paymentTerm,
+    salesAgent: facts.salesAgent,
+    bankTransferRemarks: facts.bankTransferRemarks,
     graceEndsOn: invoice.dueDate
       ? addDays(invoice.dueDate, Math.max(0, settings.graceWindowDays))
       : null,
