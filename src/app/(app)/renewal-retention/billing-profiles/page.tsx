@@ -23,6 +23,7 @@ export default async function BillingProfilesPage({
     <BillingProfilesView
       initialSearch={typeof q === "string" ? q.slice(0, 80) : ""}
       canManage={canAccessPath(user.role, user.pageAccess, "/renewal-retention/billing-profiles/manage")}
+      canManageSubscriptions={canAccessPath(user.role, user.pageAccess, "/renewal-retention/subscriptions/manage")}
     />
   )
 }

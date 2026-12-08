@@ -24,6 +24,8 @@ export type OverviewData = {
   today: string
   /** The steps to a first invoice, ticked off from real data. */
   setup: SetupChecklist
+  /** "Pilot scope: …", or null when the nightly check covers every outlet. */
+  scopeLabel: string | null
   lastRun: { finishedAt: string | null; status: string | null } | null
   kpis: {
     expiringIn30: { count: number; potentialMinor: number }
@@ -130,6 +132,7 @@ export async function loadOverview(db: Queryable = getPool()): Promise<OverviewD
   return {
     today,
     setup,
+    scopeLabel: runStatus.scopeLabel,
     lastRun: runStatus.lastStatus
       ? { finishedAt: runStatus.lastFinishedAt, status: runStatus.lastStatus }
       : null,

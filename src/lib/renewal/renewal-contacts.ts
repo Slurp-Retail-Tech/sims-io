@@ -20,6 +20,7 @@
 import getPool, { withTransaction, type Queryable } from "../db.ts"
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise"
 
+import { defaultChannelsToEnable } from "./channel-defaults.ts"
 import type {
   Channel,
   RenewalContact,
@@ -233,6 +234,10 @@ export type DesignationResult =
  *
  * CC carries no such rule: any number of contacts may be copied, including
  * none.
+ *
+ * Designating a contact either way also switches on the channels its details
+ * can carry and that it has no row for yet (see `channel-defaults.ts`), so an
+ * existing contact is reachable the moment it is made PIC or CC.
  */
 export async function setRenewalDesignation(
   mappingId: string,
@@ -298,8 +303,43 @@ export async function setRenewalDesignation(
       ]
     )
 
+    if (designation.isRenewalPic || designation.isRenewalCc) {
+      await enableDefaultChannels(connection, String(mapping.contact_id))
+    }
+
     return { ok: true as const }
   })
+}
+
+/** Add the channels a newly designated contact can be reached on. */
+async function enableDefaultChannels(connection: PoolConnection, contactId: string): Promise<void> {
+  const [contactRows] = await connection.query<RowDataPacket[]>(
+    `SELECT c.email,
+            (SELECT p.phone FROM contact_phone_numbers p
+              WHERE p.contact_id = c.id
+              ORDER BY p.is_primary DESC, p.id ASC LIMIT 1) AS primary_phone
+       FROM contacts c WHERE c.id = ? AND c.deleted_at IS NULL`,
+    [contactId]
+  )
+  const contact = contactRows[0] as { email: string | null; primary_phone: string | null } | undefined
+  if (!contact) {
+    return
+  }
+  const [channelRows] = await connection.query<RowDataPacket[]>(
+    `SELECT channel FROM contact_channels WHERE contact_id = ?`,
+    [contactId]
+  )
+  const enable = defaultChannelsToEnable(
+    { email: contact.email, primaryPhone: contact.primary_phone },
+    (channelRows as Array<{ channel: Channel }>).map((row) => row.channel)
+  )
+  for (const channel of enable) {
+    // INSERT IGNORE: a row added in the meantime is the contact's choice.
+    await connection.query<ResultSetHeader>(
+      `INSERT IGNORE INTO contact_channels (contact_id, channel, is_enabled) VALUES (?, ?, 1)`,
+      [contactId, channel]
+    )
+  }
 }
 
 /**

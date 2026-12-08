@@ -6,9 +6,13 @@ import {
   isInsideSendWindow,
   nextSendableAt,
   planDispatches,
+  rechecksOutletsBeforeSending,
+  reminderSkipReason,
   reminderTypeForNight,
   retryDelayMinutes,
 } from "./dispatch-plan.ts"
+import type { ReminderOutletState } from "./dispatch-plan.ts"
+import { resolveScopeFranchiseKeys, UNSCOPED } from "./cycle-scope.ts"
 import type { ResolvedRecipient } from "./pic-resolution.ts"
 
 function recipient(overrides: Partial<ResolvedRecipient> & { contactId: string }): ResolvedRecipient {
@@ -129,4 +133,59 @@ test("reminders stop once the invoice closes or the licence expires; receipts ne
   assert.match(cancelReason({ dispatchType: "reminder_final" }, { status: "issued", dueDate: "2026-09-22" }, today) ?? "", /expired/)
   assert.equal(cancelReason({ dispatchType: "receipt" }, { status: "paid", dueDate: "2026-09-22" }, today), null)
   assert.match(cancelReason({ dispatchType: "receipt" }, { status: "cancelled", dueDate: null }, today) ?? "", /not paid/)
+})
+
+// ---------------------------------------------------------------------------
+// Send-time re-check of queued reminders (review fix 4)
+// ---------------------------------------------------------------------------
+
+function outletState(overrides: Partial<ReminderOutletState> = {}): ReminderOutletState {
+  return {
+    outletId: "3",
+    franchiseId: "501",
+    found: true,
+    isActive: true,
+    billingHold: false,
+    billedBy: "slurp",
+    validUntilDate: "2027-02-10",
+    ...overrides,
+  }
+}
+
+test("sends a queued reminder whose outlets are all still billed and in scope", () => {
+  assert.equal(reminderSkipReason([outletState(), outletState({ outletId: "4" })], UNSCOPED), null)
+  assert.equal(reminderSkipReason([], UNSCOPED), null, "an invoice with no item outlets keeps the old behaviour")
+})
+
+test("skips a queued reminder once an outlet on it is held, switched off or reseller-billed", () => {
+  assert.equal(
+    reminderSkipReason([outletState(), outletState({ outletId: "4", billingHold: true })], UNSCOPED),
+    "Skipped: Outlet 4 is on billing hold."
+  )
+  assert.equal(reminderSkipReason([outletState({ isActive: false })], UNSCOPED), "Skipped: Outlet 3 was switched off for renewals.")
+  assert.equal(reminderSkipReason([outletState({ billedBy: "reseller" })], UNSCOPED), "Skipped: Outlet 3 is billed by a reseller.")
+  assert.equal(reminderSkipReason([outletState({ found: false })], UNSCOPED), "Skipped: Outlet 3 no longer has a subscription in SIMS.")
+})
+
+test("skips a queued reminder once its outlet falls out of the pilot scope, by the cycle's own rule", () => {
+  assert.equal(
+    reminderSkipReason([outletState({ validUntilDate: "2027-01-20" })], { expiryFrom: "2027-02-01", franchiseIds: [] }),
+    "Skipped: Outlet 3 is outside the pilot scope."
+  )
+  assert.equal(
+    reminderSkipReason([outletState()], { expiryFrom: null, franchiseIds: ["777"] }),
+    "Skipped: Outlet 3 is outside the pilot scope."
+  )
+  const scope = { expiryFrom: null, franchiseIds: ["F-12"] }
+  const keys = resolveScopeFranchiseKeys(scope, [{ externalId: "501", fid: "F-12" }])
+  assert.equal(reminderSkipReason([outletState()], scope, keys), null, "a listed FID keeps its POS-id outlets in scope")
+})
+
+test("re-checks reminders against their outlets but never a receipt for a payment already made", () => {
+  for (const type of ["reminder_first", "reminder_second", "reminder_final"] as const) {
+    assert.equal(rechecksOutletsBeforeSending(type), true, type)
+  }
+  assert.equal(rechecksOutletsBeforeSending("receipt"), false)
+  // A receipt's only gate stays the invoice being paid, held outlet or not.
+  assert.equal(cancelReason({ dispatchType: "receipt" }, { status: "paid", dueDate: "2020-01-01" }, "2027-02-01"), null)
 })
