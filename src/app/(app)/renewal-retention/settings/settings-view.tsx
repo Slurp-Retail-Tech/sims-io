@@ -15,6 +15,7 @@ import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { useToast } from "@/components/toast-provider"
 import type { SellerBlock } from "@/lib/renewal/seller"
+import { describeCycleScope } from "@/lib/renewal/cycle-scope"
 import { buildSettingsTimeline } from "@/lib/renewal/settings-timeline"
 import type { SettingsTimeline } from "@/lib/renewal/settings-timeline"
 import { cn } from "@/lib/utils"
@@ -44,8 +45,16 @@ type Settings = {
   sellerRegistrationNo: string | null
   sellerAddress: string | null
   sellerContact: string | null
+  cycleScopeExpiryFrom: string | null
+  cycleScopeFranchiseIds: string[]
+  proformaNumberPrefix: string
+  quotationNumberPrefix: string
+  taxInvoiceNumberPrefix: string
   updatedAt: string | null
 }
+
+/** The cadence agreed for the pilot: reminders at T-30, 15, 5 and 1, checked from 45 days out. */
+const PILOT_CADENCE = { offsets: [30, 15, 5, 1], readinessWindowDays: 45 }
 
 type Draft = {
   readinessWindowDays: string
@@ -67,6 +76,11 @@ type Draft = {
   sellerRegistrationNo: string
   sellerAddress: string
   sellerContact: string
+  cycleScopeExpiryFrom: string
+  cycleScopeFranchiseIds: string
+  proformaNumberPrefix: string
+  quotationNumberPrefix: string
+  taxInvoiceNumberPrefix: string
 }
 
 function toDraft(settings: Settings): Draft {
@@ -90,6 +104,11 @@ function toDraft(settings: Settings): Draft {
     sellerRegistrationNo: settings.sellerRegistrationNo ?? "",
     sellerAddress: settings.sellerAddress ?? "",
     sellerContact: settings.sellerContact ?? "",
+    cycleScopeExpiryFrom: settings.cycleScopeExpiryFrom ?? "",
+    cycleScopeFranchiseIds: settings.cycleScopeFranchiseIds.join(", "),
+    proformaNumberPrefix: settings.proformaNumberPrefix,
+    quotationNumberPrefix: settings.quotationNumberPrefix,
+    taxInvoiceNumberPrefix: settings.taxInvoiceNumberPrefix,
   }
 }
 
@@ -208,6 +227,11 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
         sellerRegistrationNo: draft.sellerRegistrationNo,
         sellerAddress: draft.sellerAddress,
         sellerContact: draft.sellerContact,
+        cycleScopeExpiryFrom: draft.cycleScopeExpiryFrom,
+        cycleScopeFranchiseIds: draft.cycleScopeFranchiseIds,
+        proformaNumberPrefix: draft.proformaNumberPrefix,
+        quotationNumberPrefix: draft.quotationNumberPrefix,
+        taxInvoiceNumberPrefix: draft.taxInvoiceNumberPrefix,
       })
       if (ok) {
         showToast("Settings saved.", "success")
@@ -347,8 +371,20 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
                   ) : null}
                 </div>
                 {fieldErrors.reminderOffsets ? <p className="text-destructive mt-1 text-xs">{fieldErrors.reminderOffsets}</p> : null}
+                {canManage ? (
+                  <button
+                    type="button"
+                    className="text-primary mt-1.5 text-xs hover:underline"
+                    onClick={() => {
+                      setOffsets([...PILOT_CADENCE.offsets])
+                      setDraft({ ...draft, readinessWindowDays: String(PILOT_CADENCE.readinessWindowDays) })
+                    }}
+                  >
+                    Use the pilot cadence: T-30, T-15, T-5, T-1, checked from 45 days out
+                  </button>
+                ) : null}
               </div>
-              {field("readinessWindowDays", "Readiness window", "Days ahead the nightly run checks plan and PIC without invoicing", { inputMode: "numeric" })}
+              {field("readinessWindowDays", "Readiness window", "Days ahead the nightly run checks plan and PIC without invoicing. At least the furthest offset", { inputMode: "numeric" })}
               <div className="flex items-center justify-between gap-4 border-b pb-2.5">
                 <span className="flex min-w-0 flex-col">
                   <span className="text-sm">Send window</span>
@@ -420,6 +456,15 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
           </CardContent>
         </Card>
       </div>
+
+      <PilotScopeCard
+        draft={draft}
+        setDraft={setDraft}
+        fieldErrors={fieldErrors}
+        canManage={canManage}
+        saving={saving}
+        onSave={() => void save()}
+      />
 
       <Card>
         <CardHeader>
@@ -510,6 +555,106 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
         </CardContent>
       </Card>
     </div>
+  )
+}
+
+/**
+ * The pilot scope and the document number prefixes. The scope sentence
+ * redraws as it is typed, matching what Overview and Actions Required will
+ * say once it is saved.
+ */
+function PilotScopeCard({
+  draft,
+  setDraft,
+  fieldErrors,
+  canManage,
+  saving,
+  onSave,
+}: {
+  draft: Draft
+  setDraft: (draft: Draft) => void
+  fieldErrors: Record<string, string>
+  canManage: boolean
+  saving: boolean
+  onSave: () => void
+}) {
+  const typedIds = [...new Set(draft.cycleScopeFranchiseIds.split(/[\s,;]+/).map((id) => id.trim()).filter(Boolean))]
+  const sentence =
+    describeCycleScope({
+      expiryFrom: /^\d{4}-\d{2}-\d{2}$/.test(draft.cycleScopeExpiryFrom) ? draft.cycleScopeExpiryFrom : null,
+      franchiseIds: typedIds,
+    }) ?? "No pilot scope: the nightly check covers every outlet."
+  const prefix = (key: "proformaNumberPrefix" | "quotationNumberPrefix" | "taxInvoiceNumberPrefix", label: string) => (
+    <SellerField label={label} hint={`${draft[key] || "?"}-2027/02-001`} error={fieldErrors[key]}>
+      <Input
+        value={draft[key]}
+        onChange={(event) => setDraft({ ...draft, [key]: event.target.value.toUpperCase() })}
+        disabled={!canManage}
+        maxLength={6}
+        className="w-28 font-mono"
+      />
+    </SellerField>
+  )
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Pilot scope and document numbers</CardTitle>
+        <CardDescription className="text-pretty">
+          The scope limits which outlets the nightly check invoices, lists in Actions Required and reminds. Invoices
+          already raised, payments and New renewal are never limited. Leave both blank to cover every outlet.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <div className="grid gap-5 [grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))]">
+          <SellerField
+            label="Outlets expiring from"
+            hint="Outlets expiring before this date are left alone. Blank for no date limit."
+            error={fieldErrors.cycleScopeExpiryFrom}
+          >
+            <Input
+              type="date"
+              value={draft.cycleScopeExpiryFrom}
+              onChange={(event) => setDraft({ ...draft, cycleScopeExpiryFrom: event.target.value })}
+              disabled={!canManage}
+              className="w-44"
+            />
+          </SellerField>
+          <SellerField
+            label="Franchises (FID)"
+            hint="Separated by commas. Blank for every franchise."
+            error={fieldErrors.cycleScopeFranchiseIds}
+          >
+            <Input
+              value={draft.cycleScopeFranchiseIds}
+              onChange={(event) => setDraft({ ...draft, cycleScopeFranchiseIds: event.target.value })}
+              placeholder="1358, 1782"
+              disabled={!canManage}
+            />
+          </SellerField>
+        </div>
+        <p className="rounded-md border border-sky-500/30 bg-sky-500/8 px-3 py-2 text-[0.8125rem] text-sky-900 dark:text-sky-100">
+          {sentence}
+        </p>
+        <div>
+          <div className="text-sm">Document number prefixes</div>
+          <p className="text-muted-foreground mb-2 text-xs text-pretty">
+            2 to 6 capital letters, different for each document. Each prefix keeps its own monthly counter, so a new
+            prefix starts at 001 and no number is ever issued twice. Documents already issued keep their numbers.
+          </p>
+          <div className="flex flex-wrap gap-5">
+            {prefix("proformaNumberPrefix", "Proforma")}
+            {prefix("quotationNumberPrefix", "Quotation")}
+            {prefix("taxInvoiceNumberPrefix", "Tax invoice")}
+          </div>
+        </div>
+        {canManage ? (
+          <Button size="sm" className="self-start" disabled={saving} onClick={onSave}>
+            {saving ? "Saving…" : "Save settings"}
+          </Button>
+        ) : null}
+      </CardContent>
+    </Card>
   )
 }
 

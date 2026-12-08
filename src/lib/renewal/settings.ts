@@ -13,6 +13,7 @@
 import getPool, { type Queryable } from "../db.ts"
 import type { ResultSetHeader, RowDataPacket } from "mysql2/promise"
 
+import { parseScopeFranchiseIds } from "./cycle-scope.ts"
 import type { BillingTerm } from "./plan-resolution.ts"
 import type { SettingsPatch } from "./settings-validation.ts"
 
@@ -52,6 +53,14 @@ export type RenewalSettings = {
   sellerAddress: string | null
   /** Newline-separated contact lines. */
   sellerContact: string | null
+  // Pilot controls (migration 046).
+  /** `YYYY-MM-DD`: the cycle only looks at outlets expiring on or after it. */
+  cycleScopeExpiryFrom: string | null
+  /** Franchise ids or FIDs the cycle is limited to. Empty means all. */
+  cycleScopeFranchiseIds: string[]
+  proformaNumberPrefix: string
+  quotationNumberPrefix: string
+  taxInvoiceNumberPrefix: string
   updatedAt: string | null
 }
 
@@ -82,6 +91,12 @@ export const DEFAULT_RENEWAL_SETTINGS: RenewalSettings = {
   sellerRegistrationNo: null,
   sellerAddress: null,
   sellerContact: null,
+  // Pilot controls (migration 046).
+  cycleScopeExpiryFrom: null,
+  cycleScopeFranchiseIds: [],
+  proformaNumberPrefix: "PI",
+  quotationNumberPrefix: "QT",
+  taxInvoiceNumberPrefix: "INV",
   updatedAt: null,
 }
 
@@ -107,6 +122,12 @@ type SettingsRow = RowDataPacket & {
   seller_registration_no: string | null
   seller_address: string | null
   seller_contact: string | null
+  // Pilot controls (migration 046).
+  cycle_scope_expiry_from: string | null
+  cycle_scope_franchise_ids: unknown
+  proforma_number_prefix: string
+  quotation_number_prefix: string
+  tax_invoice_number_prefix: string
   updated_at: string | null
 }
 
@@ -122,6 +143,8 @@ export async function loadRenewalSettings(
             respondio_whatsapp_channel_id, bukku_description_format,
             bukku_account_code, bukku_tax_code, bukku_classification_code,
             seller_name, seller_registration_no, seller_address, seller_contact,
+            cycle_scope_expiry_from, cycle_scope_franchise_ids,
+            proforma_number_prefix, quotation_number_prefix, tax_invoice_number_prefix,
             updated_at
        FROM renewal_settings WHERE id = 1`
   )
@@ -153,6 +176,12 @@ export async function loadRenewalSettings(
     sellerRegistrationNo: row.seller_registration_no,
     sellerAddress: row.seller_address,
     sellerContact: row.seller_contact,
+    // Pilot controls (migration 046).
+    cycleScopeExpiryFrom: row.cycle_scope_expiry_from ? String(row.cycle_scope_expiry_from).slice(0, 10) : null,
+    cycleScopeFranchiseIds: parseScopeFranchiseIds(row.cycle_scope_franchise_ids),
+    proformaNumberPrefix: row.proforma_number_prefix,
+    quotationNumberPrefix: row.quotation_number_prefix,
+    taxInvoiceNumberPrefix: row.tax_invoice_number_prefix,
     updatedAt: row.updated_at,
   }
 }
@@ -196,6 +225,12 @@ export async function saveRenewalSettings(
     ["sellerRegistrationNo", "seller_registration_no", (value: string | null) => value],
     ["sellerAddress", "seller_address", (value: string | null) => value],
     ["sellerContact", "seller_contact", (value: string | null) => value],
+    // Pilot controls (migration 046).
+    ["cycleScopeExpiryFrom", "cycle_scope_expiry_from", (value: string | null) => value],
+    ["cycleScopeFranchiseIds", "cycle_scope_franchise_ids", (value: string[]) => (value.length ? JSON.stringify(value) : null)],
+    ["proformaNumberPrefix", "proforma_number_prefix", (value: string) => value],
+    ["quotationNumberPrefix", "quotation_number_prefix", (value: string) => value],
+    ["taxInvoiceNumberPrefix", "tax_invoice_number_prefix", (value: string) => value],
   ]
 
   for (const [field, column, encode] of columns) {

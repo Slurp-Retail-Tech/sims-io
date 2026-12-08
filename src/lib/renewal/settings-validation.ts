@@ -8,6 +8,8 @@
  * Pure and runtime-free so the rules are unit-tested under `node --test`.
  */
 
+import { validateScopeInput } from "./cycle-scope.ts"
+import { isValidNumberPrefix } from "./numbering.ts"
 import type { BillingTerm } from "./plan-resolution.ts"
 
 export type SettingsPatchInput = {
@@ -32,6 +34,12 @@ export type SettingsPatchInput = {
   sellerRegistrationNo?: unknown
   sellerAddress?: unknown
   sellerContact?: unknown
+  // Pilot controls (migration 046).
+  cycleScopeExpiryFrom?: unknown
+  cycleScopeFranchiseIds?: unknown
+  proformaNumberPrefix?: unknown
+  quotationNumberPrefix?: unknown
+  taxInvoiceNumberPrefix?: unknown
 }
 
 export type SettingsPatch = {
@@ -58,7 +66,24 @@ export type SettingsPatch = {
   sellerAddress?: string | null
   /** Newline-separated; phone, email, website, one per line. */
   sellerContact?: string | null
+  // Pilot controls (migration 046).
+  cycleScopeExpiryFrom?: string | null
+  cycleScopeFranchiseIds?: string[]
+  proformaNumberPrefix?: string
+  quotationNumberPrefix?: string
+  taxInvoiceNumberPrefix?: string
 }
+
+/** What the cross-field rules need from the settings as they stand. */
+export type CurrentSettingsForValidation = {
+  reminderOffsets: number[]
+  readinessWindowDays: number
+  proformaNumberPrefix: string
+  quotationNumberPrefix: string
+  taxInvoiceNumberPrefix: string
+}
+
+const PREFIX_FIELDS = ["proformaNumberPrefix", "quotationNumberPrefix", "taxInvoiceNumberPrefix"] as const
 
 export type FieldError = { field: string; message: string }
 
@@ -165,7 +190,17 @@ function optionalLines(
   return lines.length ? lines.join("\n") : null
 }
 
-export function validateSettingsPatch(input: SettingsPatchInput): SettingsValidation {
+/**
+ * `current` is the settings as saved, for the rules that compare one field
+ * with another: the readiness window must reach the furthest reminder offset,
+ * and the three number prefixes must differ. Each rule runs only when the
+ * patch touches one of its fields, so an environment already outside a rule
+ * can still save unrelated changes.
+ */
+export function validateSettingsPatch(
+  input: SettingsPatchInput,
+  current?: CurrentSettingsForValidation
+): SettingsValidation {
   const errors: FieldError[] = []
   const patch: SettingsPatch = {}
 
@@ -296,8 +331,72 @@ export function validateSettingsPatch(input: SettingsPatchInput): SettingsValida
     if (value !== undefined) patch.sellerContact = value
   }
 
+  // Pilot controls (migration 046): the cycle scope, the number prefixes, and
+  // the rules that compare fields with each other.
+  const scope = validateScopeInput(
+    { expiryFrom: input.cycleScopeExpiryFrom, franchiseIds: input.cycleScopeFranchiseIds },
+    errors
+  )
+  if (scope.expiryFrom !== undefined) patch.cycleScopeExpiryFrom = scope.expiryFrom
+  if (scope.franchiseIds !== undefined) patch.cycleScopeFranchiseIds = scope.franchiseIds
+
+  for (const field of PREFIX_FIELDS) {
+    const raw = input[field]
+    if (raw === undefined) continue
+    const value = typeof raw === "string" ? raw.trim().toUpperCase() : raw
+    if (isValidNumberPrefix(value)) {
+      patch[field] = value
+    } else {
+      errors.push({ field, message: "Use 2 to 6 letters, A to Z." })
+    }
+  }
+
+  if (errors.length === 0 && current) {
+    errors.push(...crossFieldErrors(patch, current))
+  }
+
   if (errors.length > 0) {
     return { ok: false, errors }
   }
   return { ok: true, patch }
+}
+
+/**
+ * The rules that need more than one field, judged on the patch laid over the
+ * saved settings.
+ *
+ * A readiness window shorter than the furthest offset means an outlet's first
+ * warning arrives on the night its proforma is due, which is what the window
+ * exists to prevent. Two document kinds on one prefix would share a counter
+ * and be told apart only by the heading.
+ */
+export function crossFieldErrors(
+  patch: SettingsPatch,
+  current: CurrentSettingsForValidation
+): FieldError[] {
+  const errors: FieldError[] = []
+
+  if (patch.reminderOffsets !== undefined || patch.readinessWindowDays !== undefined) {
+    const offsets = patch.reminderOffsets ?? current.reminderOffsets
+    const window = patch.readinessWindowDays ?? current.readinessWindowDays
+    const furthest = offsets.reduce((max, offset) => Math.max(max, offset), 0)
+    if (window < furthest) {
+      errors.push({
+        field: "readinessWindowDays",
+        message: `Make the readiness window at least ${furthest} days, the furthest reminder offset.`,
+      })
+    }
+  }
+
+  if (PREFIX_FIELDS.some((field) => patch[field] !== undefined)) {
+    const merged = PREFIX_FIELDS.map((field) => patch[field] ?? current[field])
+    PREFIX_FIELDS.forEach((field, index) => {
+      const shared = merged.filter((prefix) => prefix === merged[index]).length > 1
+      if (patch[field] !== undefined && shared) {
+        errors.push({ field, message: "Each document type needs its own prefix." })
+      }
+    })
+  }
+
+  return errors
 }

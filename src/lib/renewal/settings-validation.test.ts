@@ -79,3 +79,72 @@ test("every error names its field, so the form can point at it", () => {
     ["graceWindowDays", "maxSessionRetries"]
   )
 })
+
+// ---------------------------------------------------------------------------
+// Pilot controls (migration 046)
+// ---------------------------------------------------------------------------
+
+const SAVED = {
+  reminderOffsets: [15, 5, 1],
+  readinessWindowDays: 30,
+  proformaNumberPrefix: "PI",
+  quotationNumberPrefix: "QT",
+  taxInvoiceNumberPrefix: "INV",
+}
+
+test("accepts the pilot cadence: offsets 30, 15, 5, 1 with a 45-day readiness window", () => {
+  const result = validateSettingsPatch({ reminderOffsets: [1, 5, 15, 30], readinessWindowDays: "45" }, SAVED)
+  assert.deepEqual(result, { ok: true, patch: { reminderOffsets: [30, 15, 5, 1], readinessWindowDays: 45 } })
+})
+
+test("refuses a readiness window shorter than the furthest offset, judged on the saved values too", () => {
+  // Saved window 30; a 40-day offset would be invoiced before the first warning.
+  const raisedOffsets = validateSettingsPatch({ reminderOffsets: [40, 15, 5, 1] }, SAVED)
+  assert.equal(raisedOffsets.ok, false)
+  assert.equal(!raisedOffsets.ok && raisedOffsets.errors[0].field, "readinessWindowDays")
+
+  const shrunkWindow = validateSettingsPatch({ readinessWindowDays: 10 }, SAVED)
+  assert.equal(shrunkWindow.ok, false)
+
+  assert.equal(validateSettingsPatch({ readinessWindowDays: 15 }, SAVED).ok, true, "equal to the furthest offset is enough")
+})
+
+test("leaves an unrelated change alone when the saved settings already break the window rule", () => {
+  const broken = { ...SAVED, readinessWindowDays: 5 }
+  assert.equal(validateSettingsPatch({ graceWindowDays: 20 }, broken).ok, true)
+})
+
+test("accepts the pilot scope and normalises a typed franchise list", () => {
+  const result = validateSettingsPatch({ cycleScopeExpiryFrom: "2027-02-01", cycleScopeFranchiseIds: "501, 777" }, SAVED)
+  assert.deepEqual(result, {
+    ok: true,
+    patch: { cycleScopeExpiryFrom: "2027-02-01", cycleScopeFranchiseIds: ["501", "777"] },
+  })
+  assert.deepEqual(validateSettingsPatch({ cycleScopeExpiryFrom: "", cycleScopeFranchiseIds: "" }, SAVED), {
+    ok: true,
+    patch: { cycleScopeExpiryFrom: null, cycleScopeFranchiseIds: [] },
+  })
+})
+
+test("upper-cases prefixes and refuses ones outside 2 to 6 letters", () => {
+  assert.deepEqual(validateSettingsPatch({ proformaNumberPrefix: " spi " }, SAVED), {
+    ok: true,
+    patch: { proformaNumberPrefix: "SPI" },
+  })
+  for (const value of ["P", "SLURPPI", "P1", 7]) {
+    const result = validateSettingsPatch({ proformaNumberPrefix: value }, SAVED)
+    assert.equal(result.ok, false, String(value))
+    assert.equal(!result.ok && result.errors[0].field, "proformaNumberPrefix")
+  }
+})
+
+test("refuses a prefix another document type already uses", () => {
+  const result = validateSettingsPatch({ quotationNumberPrefix: "PI" }, SAVED)
+  assert.equal(result.ok, false)
+  assert.equal(!result.ok && result.errors[0].field, "quotationNumberPrefix")
+  assert.equal(
+    validateSettingsPatch({ proformaNumberPrefix: "QT", quotationNumberPrefix: "PI" }, SAVED).ok,
+    true,
+    "swapping two prefixes in one save is fine"
+  )
+})
