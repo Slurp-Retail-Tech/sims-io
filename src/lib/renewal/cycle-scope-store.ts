@@ -50,10 +50,12 @@ export async function loadScopeFranchiseKeys(
 }
 
 /**
- * Raise `missing_valid_until` for every active, Slurp-billed, in-scope outlet
- * that has no expiry date, and close the entries whose outlet no longer
- * qualifies. Such an outlet can never enter the cycle's date range, so
- * without this it would be invisible rather than blocked.
+ * Raise `missing_valid_until` for active, Slurp-billed outlets that have no
+ * expiry date, and close the entries whose outlet no longer qualifies. Such an
+ * outlet can never enter the cycle's date range, so without this it would be
+ * invisible rather than blocked. With a pilot scope set, only outlets of the
+ * listed franchises are raised, and a date-only scope raises none (see
+ * `planMissingExpiryEntries`).
  */
 export async function sweepMissingValidUntil(
   scope: CycleScope,

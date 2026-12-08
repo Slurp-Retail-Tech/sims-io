@@ -4,6 +4,8 @@ import test from "node:test"
 import {
   cycleSkipReason,
   describeCycleScope,
+  franchiseKey,
+  isFranchiseInScope,
   isInCycleScope,
   isScopeActive,
   parseScopeFranchiseIds,
@@ -77,7 +79,34 @@ test("a listed FID admits the franchise filed under its POS id, and the other wa
   assert.equal(isInCycleScope(sub({ franchiseId: "502" }), scope, keys), false)
 
   const byId = resolveScopeFranchiseKeys({ expiryFrom: null, franchiseIds: ["502"] }, [{ externalId: "502", fid: "F-13" }])
-  assert.deepEqual([...byId].sort(), ["502", "F-13"])
+  assert.deepEqual([...byId].sort(), ["502", "F-13", "f-13"])
+})
+
+test("matches franchise ids as trimmed strings without regard to case, whether typed or stored as numbers", () => {
+  assert.equal(franchiseKey(" F-12 "), "f-12")
+  assert.equal(franchiseKey(501), "501")
+
+  // The list holds a number, the subscription a string, and the other way round.
+  const numeric: CycleScope = { expiryFrom: null, franchiseIds: [501 as unknown as string] }
+  assert.equal(isFranchiseInScope("501", numeric), true)
+  assert.equal(isFranchiseInScope(" 501 ", { expiryFrom: null, franchiseIds: ["501"] }), true)
+  assert.equal(isFranchiseInScope(501, { expiryFrom: null, franchiseIds: ["501"] }), true)
+
+  // A differently cased FID is found by SQL (case-insensitive) and now widened in JS too.
+  const scope: CycleScope = { expiryFrom: null, franchiseIds: ["f-12"] }
+  const keys = resolveScopeFranchiseKeys(scope, [{ externalId: 501 as unknown as string, fid: "F-12" }])
+  assert.equal(isInCycleScope(sub({ franchiseId: "501" }), scope, keys), true)
+  assert.equal(isInCycleScope(sub({ franchiseId: "F-12" }), scope, keys), true)
+  assert.equal(isInCycleScope(sub({ franchiseId: "502" }), scope, keys), false)
+  assert.ok(keys.has("F-12") && keys.has("501"), "keeps the spellings for SQL IN lists")
+})
+
+test("de-duplicates typed and stored ids by the same rule, keeping the first spelling", () => {
+  const errors: ScopeFieldError[] = []
+  assert.deepEqual(validateScopeInput({ franchiseIds: "F-12, f-12 ,501" }, errors).franchiseIds, ["F-12", "501"])
+  assert.deepEqual(validateScopeInput({ franchiseIds: [501, "501", " 501 "] }, errors).franchiseIds, ["501"])
+  assert.deepEqual(errors, [])
+  assert.deepEqual(parseScopeFranchiseIds([501, "501", "F-12", "f-12", { a: 1 }, null]), ["501", "F-12"])
 })
 
 // ---------------------------------------------------------------------------
@@ -119,6 +148,39 @@ test("raises missing_valid_until for in-scope Slurp-billed outlets with no date,
   ]
   const plan = planMissingExpiryEntries(missing, [], { expiryFrom: "2027-02-01", franchiseIds: ["501"] })
   assert.deepEqual(plan.raise.map((row) => row.outletId), ["1"])
+})
+
+test("raises missing_valid_until for every Slurp-billed outlet with no date when no scope is set", () => {
+  const missing = [
+    sub({ outletId: "1", validUntilDate: null }),
+    sub({ outletId: "2", validUntilDate: null, franchiseId: "999" }),
+    sub({ outletId: "3", validUntilDate: null, billingHold: true }),
+  ]
+  const plan = planMissingExpiryEntries(missing, [], UNSCOPED)
+  assert.deepEqual(plan.raise.map((row) => row.outletId), ["1", "2"])
+})
+
+test("a scope with a franchise list raises only for outlets of the listed franchises", () => {
+  const missing = [
+    sub({ outletId: "1", validUntilDate: null, franchiseId: "501" }),
+    sub({ outletId: "2", validUntilDate: null, franchiseId: "999" }),
+  ]
+  const scope: CycleScope = { expiryFrom: null, franchiseIds: ["501"] }
+  assert.deepEqual(planMissingExpiryEntries(missing, [], scope).raise.map((row) => row.outletId), ["1"])
+  const widened = resolveScopeFranchiseKeys({ expiryFrom: null, franchiseIds: ["F-9"] }, [{ externalId: "999", fid: "F-9" }])
+  assert.deepEqual(
+    planMissingExpiryEntries(missing, [], { expiryFrom: null, franchiseIds: ["F-9"] }, widened).raise.map((row) => row.outletId),
+    ["2"],
+    "a listed FID admits the franchise filed under its POS id"
+  )
+})
+
+test("a scope with a date and no franchise list raises nothing, and closes what is open", () => {
+  const missing = [sub({ outletId: "1", validUntilDate: null }), sub({ outletId: "2", validUntilDate: null, franchiseId: "999" })]
+  const open = [{ id: "10", franchiseId: "501", outletId: "1", invoiceId: null }]
+  const plan = planMissingExpiryEntries(missing, open, FROM_FEB)
+  assert.deepEqual(plan.raise, [])
+  assert.deepEqual(plan.resolveIds, ["10"])
 })
 
 test("closes an entry once the date arrives or the outlet stops qualifying, and keeps one still missing", () => {

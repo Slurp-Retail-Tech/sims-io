@@ -46,6 +46,30 @@ export type ScopedSubscription = {
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 
+/**
+ * How franchise ids are compared everywhere in the scope: as trimmed strings,
+ * without regard to case. Ids reach here as strings from VARCHAR columns, as
+ * numbers or strings from the settings JSON and the form, and MySQL's
+ * collation matches them case-insensitively, so the JS side must too.
+ */
+export function franchiseKey(id: string | number): string {
+  return String(id).trim().toLowerCase()
+}
+
+/** Trimmed, blanks dropped, de-duplicated by `franchiseKey`, first spelling kept. */
+function uniqueFranchiseIds(entries: ReadonlyArray<string | number>): string[] {
+  const seen = new Set<string>()
+  const ids: string[] = []
+  for (const entry of entries) {
+    const id = String(entry).trim()
+    const key = franchiseKey(id)
+    if (id === "" || seen.has(key)) continue
+    seen.add(key)
+    ids.push(id)
+  }
+  return ids
+}
+
 /** True once either half of the scope is set. */
 export function isScopeActive(scope: CycleScope): boolean {
   return scope.expiryFrom !== null || scope.franchiseIds.length > 0
@@ -55,13 +79,14 @@ export function isScopeActive(scope: CycleScope): boolean {
  * Whether a franchise is in scope. `inScopeFranchiseIds` is the scope's list
  * already expanded to every key the franchise may be filed under (see
  * `resolveScopeFranchiseKeys`); an empty scope list admits every franchise.
+ * Compared by `franchiseKey`.
  */
 export function isFranchiseInScope(
-  franchiseId: string,
+  franchiseId: string | number,
   scope: CycleScope,
-  inScopeFranchiseIds: ReadonlySet<string> = new Set(scope.franchiseIds)
+  inScopeFranchiseIds: ReadonlySet<string> = resolveScopeFranchiseKeys(scope, [])
 ): boolean {
-  return scope.franchiseIds.length === 0 || inScopeFranchiseIds.has(franchiseId)
+  return scope.franchiseIds.length === 0 || inScopeFranchiseIds.has(franchiseKey(franchiseId))
 }
 
 /**
@@ -131,17 +156,28 @@ export function splitForCycle<T extends ScopedSubscription>(
  * Every franchise key the scope admits: each listed id, plus the other
  * identifier of the same merchant. Staff type the FID they see; subscriptions
  * are keyed by the POS id (`merchants.external_id`), and the two can differ.
+ *
+ * Matched by `franchiseKey`. The set holds each id both as spelled (trimmed),
+ * for SQL `IN` lists, and as its `franchiseKey`, for `isFranchiseInScope`.
  */
 export function resolveScopeFranchiseKeys(
   scope: CycleScope,
-  merchants: ReadonlyArray<{ externalId: string; fid: string | null }>
+  merchants: ReadonlyArray<{ externalId: string | number; fid: string | number | null }>
 ): Set<string> {
-  const listed = new Set(scope.franchiseIds)
-  const keys = new Set(listed)
+  const listed = new Set(scope.franchiseIds.map(franchiseKey).filter(Boolean))
+  const keys = new Set<string>()
+  const add = (id: string | number): void => {
+    const spelled = String(id).trim()
+    if (spelled === "") return
+    keys.add(spelled)
+    keys.add(franchiseKey(spelled))
+  }
+  scope.franchiseIds.forEach(add)
   for (const merchant of merchants) {
-    if (listed.has(merchant.externalId) || (merchant.fid !== null && listed.has(merchant.fid))) {
-      keys.add(merchant.externalId)
-      if (merchant.fid !== null) keys.add(merchant.fid)
+    const fid = merchant.fid === null ? null : franchiseKey(merchant.fid)
+    if (listed.has(franchiseKey(merchant.externalId)) || (fid !== null && listed.has(fid))) {
+      add(merchant.externalId)
+      if (merchant.fid !== null) add(merchant.fid)
     }
   }
   return keys
@@ -219,7 +255,7 @@ export function validateScopeInput(
     if (entries === undefined || entries.some((entry) => typeof entry !== "string" && typeof entry !== "number")) {
       errors.push({ field: "cycleScopeFranchiseIds", message: "List franchise ids, separated by commas." })
     } else {
-      const ids = [...new Set(entries.map((entry) => String(entry).trim()).filter(Boolean))]
+      const ids = uniqueFranchiseIds(entries as Array<string | number>)
       if (ids.some((id) => id.includes("|") || id.length > 120)) {
         errors.push({ field: "cycleScopeFranchiseIds", message: "A franchise id cannot contain | or run past 120 characters." })
       } else if (ids.length > 500) {
@@ -246,7 +282,9 @@ export function parseScopeFranchiseIds(value: unknown): string[] {
   if (!Array.isArray(raw)) {
     return []
   }
-  return [...new Set(raw.map((entry) => String(entry).trim()).filter(Boolean))]
+  return uniqueFranchiseIds(
+    raw.filter((entry): entry is string | number => typeof entry === "string" || typeof entry === "number")
+  )
 }
 
 function isRealDate(value: string): boolean {
@@ -258,11 +296,19 @@ function isRealDate(value: string): boolean {
 /**
  * Which `missing_valid_until` entries to raise and which to close.
  *
- * `missing` is every active outlet with no expiry date. Raised for those the
- * cycle would process (Slurp-billed, not on hold, in scope); every open entry
- * not raised again is closed, which covers the date arriving, the outlet
- * being switched off, put on hold, billed by a reseller, or leaving the scope.
- * Entries tied to an invoice belong to post-payment and are never touched.
+ * `missing` is every active outlet with no expiry date. Raised only for
+ * Slurp-billed outlets not on hold, and then:
+ *
+ *  - no scope: every one, as before the scope existed;
+ *  - a scope with a franchise list: only outlets of the listed franchises;
+ *  - a scope with a date and no franchise list: none. An outlet with no date
+ *    cannot be placed against the date, and raising for every franchise would
+ *    swamp the queue during a pilot that was narrowed on purpose.
+ *
+ * Every open entry not raised again is closed, which covers the date
+ * arriving, the outlet being switched off, put on hold, billed by a reseller,
+ * or leaving the scope. Entries tied to an invoice belong to post-payment and
+ * are never touched.
  */
 export function planMissingExpiryEntries<T extends ScopedSubscription & { outletId: string }>(
   missing: readonly T[],
@@ -270,11 +316,20 @@ export function planMissingExpiryEntries<T extends ScopedSubscription & { outlet
   scope: CycleScope,
   inScopeFranchiseIds?: ReadonlySet<string>
 ): { raise: T[]; resolveIds: string[] } {
-  const raise = missing.filter((row) => cycleSkipReason(row, scope, inScopeFranchiseIds) === null)
-  const raised = new Set(raise.map((row) => `${row.franchiseId}|${row.outletId}`))
+  const raise = missing.filter((row) => {
+    if (cycleSkipReason(row, UNSCOPED) !== null) {
+      return false
+    }
+    if (!isScopeActive(scope)) {
+      return true
+    }
+    return scope.franchiseIds.length > 0 && isFranchiseInScope(row.franchiseId, scope, inScopeFranchiseIds)
+  })
+  const outletKey = (franchiseId: string, outletId: string): string => `${franchiseKey(franchiseId)}|${outletId.trim()}`
+  const raised = new Set(raise.map((row) => outletKey(row.franchiseId, row.outletId)))
   const resolveIds = open
     .filter((entry) => entry.invoiceId === null)
-    .filter((entry) => entry.outletId === null || !raised.has(`${entry.franchiseId}|${entry.outletId}`))
+    .filter((entry) => entry.outletId === null || !raised.has(outletKey(entry.franchiseId, entry.outletId)))
     .map((entry) => entry.id)
   return { raise, resolveIds }
 }
