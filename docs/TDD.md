@@ -1773,7 +1773,7 @@ same window through `?month=` (`YYYY-MM` or `YYYY`, which replaces the
 directories for the list are loaded in three queries for every franchise
 (`loadRenewalDirectories`) instead of three per franchise.
 
-**Pilot controls (migration 046).** Five controls for running the cycle on
+**Pilot controls (migration 046).** Controls for running the cycle on
 real merchant data, each with its rule in a pure, tested module.
 
 - *Pilot scope.* `renewal_settings.cycle_scope_expiry_from` (DATE) and
@@ -1786,7 +1786,9 @@ real merchant data, each with its rule in a pure, tested module.
   invoices are never scoped: the lapse and stale-proforma sweeps, payment,
   post-payment and the public page run as before, and manual **New renewal**
   is not limited. An open proforma for an out-of-scope outlet gets no further
-  reminders. Overview and Actions Required state the active scope
+  reminders, and a reminder already queued is skipped at send time (below).
+  Franchise ids are compared as trimmed strings without regard to case
+  (`franchiseKey`), whether they arrive as numbers or strings. Overview and Actions Required state the active scope
   (`describeCycleScope`: "Pilot scope: outlets expiring from 1 Feb 2027, all
   franchises"), and the run status counts only in-scope outlets.
 - *What the cycle skips.* Reseller-billed outlets, outlets on a billing hold and
@@ -1795,11 +1797,12 @@ real merchant data, each with its rule in a pure, tested module.
   the next run. Held and reseller-billed outlets due beside a grouped invoice
   are still recorded in its `excluded_outlets_json`. `is_active = 0` outlets
   were already filtered by the query.
-- *Missing expiry.* Every run raises the blocking `missing_valid_until` for each
-  active, Slurp-billed, not-held, in-scope outlet whose `valid_until` is NULL
-  (an outlet with no date passes the date half of the scope; the franchise
-  half still applies), and resolves the entry once the date arrives or the
-  outlet stops qualifying (`planMissingExpiryEntries`, `sweepMissingValidUntil`
+- *Missing expiry.* Every run raises the blocking `missing_valid_until` for
+  active, Slurp-billed, not-held outlets whose `valid_until` is NULL. With no
+  scope, every such outlet; with a scope that lists franchises, only outlets
+  of those franchises; with a scope that has a date and no franchise list,
+  none (an outlet with no date cannot be placed against the date). The entry
+  resolves once the date arrives or the outlet stops qualifying (`planMissingExpiryEntries`, `sweepMissingValidUntil`
   in `cycle-scope-store.ts`). Entries tied to an invoice belong to
   post-payment and are left alone.
 - *Staff switches.* `GET`/`PATCH /api/renewals/subscriptions/[franchiseId]/switches`
@@ -1809,21 +1812,34 @@ real merchant data, each with its rule in a pure, tested module.
   `reseller_name`. A hold needs a reason and a reseller a name; lifting the hold
   or returning to Slurp clears them (`billing-switches-rules.ts`). Every change
   writes one `renewal_subscription_events` row (event type, actor, before and
-  after), and the dialog, opened from a Renewal List franchise card or a
+  after). Setting `is_active` by hand, either way, records
+  `activity_set_by = 'staff'`; sending the current value pins it the same way
+  (**Keep it on** / **Keep it off** in the dialog). The dialog, opened from a Renewal List franchise card or a
   Billing Profiles row, lists every outlet, inactive ones included, with the
   last 20 changes.
-- *POS-inactive outlets.* The subscription sync maps the POS outlet status to
-  `is_active` one way (`subscription-sync.ts`, `decideActivity`,
-  `initialActivity`). `merchant_outlets.status` is the POS `status`, `state`,
-  `lifecycle` or `status_code` (`mapStatus`: numeric 1/0 become
-  Active/Inactive, other values pass through). Only `inactive`, `closed`,
-  `disabled`, `deactivated`, `terminated` and `0` (trimmed,
-  case-insensitive; `POS_INACTIVE_STATUSES`) switch an outlet off, recorded as
-  `outlet_subscriptions.inactive_by = 'pos'`; any other value, blank included,
-  leaves it active. The sync switches an outlet back on only when it was the
-  one that switched it off, so `inactive_by = 'staff'` (or a direct write with
-  no marker, such as an import) is never undone. `billing_hold` is never
-  written by the sync.
+- *POS-closed outlets (opt-in).* `renewal_settings.pos_closed_statuses` (JSON
+  array, edited on the Settings page; empty by default) lists the POS outlet
+  statuses that mean an outlet has closed for good. `merchant_outlets.status`
+  is the POS `status`, `state`, `lifecycle` or `status_code` (`mapStatus`:
+  numeric 1/0 become Active/Inactive, other values pass through), and some
+  values describe the licence rather than the shop, so nothing is mapped until
+  staff list it. With the list empty the sync never switches an outlet off by
+  POS status. A listed status (trimmed, case-insensitive; `isPosStatusClosed`)
+  switches an active outlet off, recorded as
+  `outlet_subscriptions.activity_set_by = 'pos'`, and the sync switches it back
+  on when POS stops reporting a listed status (`subscription-sync.ts`,
+  `decideActivity`, `initialActivity`). `activity_set_by` records who set the
+  current `is_active`: a `'staff'` row is never changed by the sync, in either
+  direction, and the sync's UPDATE re-checks that in SQL so a switch made
+  while it runs is kept. A row with no marker (NULL: written before 046 or by
+  an import that does not set it) is never switched on. `billing_hold` is
+  never written by the sync.
+- *Queued reminders.* At send time the dispatch sender re-reads the
+  subscriptions of every outlet on a reminder's invoice. If any was switched
+  off, put on billing hold, made reseller-billed, lost its subscription or
+  left the pilot scope since the reminder was queued, the row is closed as
+  `cancelled` with a "Skipped: …" note: no send, no retry
+  (`reminderSkipReason` in `dispatch-plan.ts`). Receipts are never re-checked.
 - *Channels on designation.* Making a contact renewal PIC or CC
   (`setRenewalDesignation`) adds the channels it has no row for and can be
   reached on: email for a usable address, WhatsApp only for a recognised
