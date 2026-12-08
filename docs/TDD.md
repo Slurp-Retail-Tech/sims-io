@@ -1813,6 +1813,117 @@ It ships switched off (`dispatch_enabled`).
 - **Payer documents stay on SMTP** (`post-payment.ts`), not Respond.io: a
   deliberate deviation from PRD 4.15 (AC22), held by the same kill switch.
 
+## Renewal book import
+
+**Renewal → Import** (`/renewal-retention/import`) loads the renewal book (the
+Finance spreadsheet, .xlsx or .csv) into SIMS: plan assignments and agreed
+prices, renewal PIC and CCs, billing profiles, ship-to addresses and each
+outlet's billing flags. Staff run a dry run, read the report, then commit.
+Committing the same book again changes nothing.
+
+- **Layers.** `book-import-parse.ts` (pure, tested) reads the workbook: it
+  prefers a "Main List" sheet, finds the header row, and parses dates, prices,
+  terms, tiers, flags, people and billing details. `book-import-plan.ts` (pure,
+  tested) diffs each franchise against a snapshot of SIMS and returns the
+  operations plus a per-row outcome. `book-import.ts` loads that snapshot,
+  executes the plan and records each run. The routes under
+  `/api/renewals/import/` (`dry-run`, `commit`, `runs`, `runs/[runId]`) stay
+  thin.
+- **Keys, never guesses.** FID (the merchant's `external_id`, or its `fid`
+  alias) plus OID resolve to `outlet_subscriptions`. Rows with a blank OID,
+  an unknown franchise or outlet, or a repeated FID:OID are errors and are
+  skipped.
+- **Expiry is never written.** A row whose Expiry Date differs from
+  `valid_until_date`, or whose outlet has none, is reported (*Expiry differs*).
+  If the end of the Renewal Date range differs from Expiry Date, that is a
+  warning.
+- **Prices.**
+  - Licence Plan (essential/meal/premium/feast) picks the plan chosen for
+    that tier on the form. Blank or unknown tiers use the form's default plan.
+  - Payment Plan: ANNUALLY maps to `annually`; BI-ANNUALLY, HALF YEARLY and
+    6 MONTHS map to `bi_annually`; any other value is a row error.
+  - A price that differs from the catalog becomes an override with reason
+    "Imported from renewal book <date>".
+  - Writes go through `createAssignmentOn`, so the usual supersede, lock and
+    approval rules apply. Over-threshold overrides are created `pending`.
+  - Scope is franchise when every billable outlet of the FID shares plan,
+    term and price, and no row of it is blocked. Otherwise it is outlet. A
+    franchise price ends the outlet assignments it replaces, and warns about
+    SIMS outlets the book does not list.
+  - The commit option *Approve imported prices* needs the approve-override
+    key. It approves the import's pending overrides and records the committer
+    as approver.
+- **Branch and Status.**
+  - Branch containing RESELLER: `billed_by = 'reseller'`, with
+    `reseller_name`.
+  - Closed, Switched System, Discontinued and Branch PLUS WITHDRAWN:
+    `is_active = 0`.
+  - Freeze and MIA: `billing_hold = 1`, with a reason prefixed
+    "Renewal book: ". A hold is the reversible choice and keeps the outlet in
+    view.
+  - ACTIVE, ALMOST EXPIRY, Account Renewed or blank: active, and a hold the
+    import itself set is lifted. A staff-set hold is never lifted; it is
+    reported instead.
+  - An unknown status changes nothing and is reported as a warning.
+  - Switching an outlet off also sets `inactive_by = 'staff'`, so the POS sync
+    does not turn it back on. Switching it on clears `inactive_by` (column
+    from migration 046).
+- **Contacts.**
+  - PIC 1 (name, email, mobiles) becomes the renewal PIC; PIC 2 and 3 become
+    CCs.
+  - Phone cells are split and only Malaysian mobiles are kept. Values are
+    checked with `toE164` and `isUsableEmail`.
+  - An existing contact with the same email is reused, so a shared mailbox
+    stays one contact across franchises. A phone that already belongs to
+    another contact is not copied. Before inserting, the existing duplicate
+    finder runs inside the transaction.
+  - A channel is enabled only when its address is usable.
+  - One PIC per scope, using the same rules as Contacts (`decidePicMapping`).
+    An existing PIC held by someone else is kept and reported.
+- **Billing profiles.**
+  - Fields: Company Name as legal name, registration number (12 digits read
+    as BRN), old registration number, TIN, SST and billing address
+    (postcode and state split out).
+  - Profiles are written with `source = 'renewal_book'` (migration 045). A
+    new profile starts as `match_status = 'auto'`.
+  - Precedence is manual, then Bukku, then book. A hand-entered (`manual`) or
+    Bukku-linked profile is left alone. A single exact Bukku match replaces a
+    book profile.
+  - When an FID's rows disagree, the profile is skipped and reported.
+  - Registration numbers in scientific notation are warnings, not values.
+  - Open documents are refreshed (`refreshOpenDocuments`).
+- **Ship-to.** Shipping Address fills `outlet_subscriptions.ship_to_address`
+  (migration 045). It is set when different and never cleared. The POS sync
+  never writes it.
+- **Commit.**
+  1. The dry run returns the file's SHA-256. Commit refuses a file that does
+     not match it (409).
+  2. A MySQL named lock (`GET_LOCK('sims:renewal-book-import', 0)`) allows one
+     commit at a time.
+  3. A `renewal_book_imports` row is written (`running`).
+  4. Each franchise with work runs in its own transaction: `lockFranchise`,
+     then re-read its state and plan it again, then write. Writes are decided
+     on fresh data, not on the dry run's snapshot. A franchise that fails
+     rolls back alone, and its rows become errors.
+  5. The run row ends `completed` with counts and per-row outcomes, or
+     `failed` with the error. A row left `running` for more than an hour is
+     shown as *interrupted*.
+- **Idempotency.** The plan is a diff, so committing a book that has already
+  been applied produces no operations, and every row reads *Unchanged*. A test
+  re-plans the state a plan produced to check this.
+- **Access.** There is no new key, because the import does in bulk what four
+  keys already govern.
+  - Page, dry run and past runs: `plans/manage`.
+  - Commit: `plans/manage`, `billing-profiles/manage`,
+    `subscriptions/manage` and `/contacts`.
+  - Approving prices: the commit keys plus `plans/approve-override`.
+  - The rules are in `book-import-access.ts` and tested.
+- **Schema.** Migration 045 adds `renewal_book_imports` and
+  `outlet_subscriptions.ship_to_address`, and widens
+  `renewal_billing_profiles.source`. `schema.sql` is not changed, because it
+  is the snapshot at migration 025. As with migrations 030–044, these tables
+  reach a fresh database through the migrations.
+
 ## Milestones
 
 **M0 – Project Setup (1 week)**
