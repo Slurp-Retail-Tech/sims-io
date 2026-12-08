@@ -10,6 +10,7 @@ import {
   linkBukkuContact,
   saveManualProfile,
   setDefaultDocument,
+  setSalesAgent,
 } from "@/lib/renewal/billing-profiles"
 
 import { BILLING_PROFILES_MANAGE_PATH } from "../helpers"
@@ -33,6 +34,7 @@ const bodySchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("link"), contactCode: z.string().trim().min(1).max(64) }),
   z.object({ action: z.literal("confirm") }),
   z.object({ action: z.literal("set_default_document"), defaultDocument: z.enum(["proforma", "quotation"]) }),
+  z.object({ action: z.literal("set_sales_agent"), salesAgent: optional(120) }),
   z.object({
     action: z.literal("manual"),
     bukkuContactCode: optional(64),
@@ -84,6 +86,10 @@ async function handlePut(request: NextRequest, context: RouteContext): Promise<R
     if (body.action === "set_default_document") {
       await setDefaultDocument(franchiseId, body.defaultDocument, auth.user.id)
       return NextResponse.json({ defaultDocument: body.defaultDocument })
+    }
+    if (body.action === "set_sales_agent") {
+      await setSalesAgent(franchiseId, body.salesAgent, auth.user.id)
+      return NextResponse.json({ salesAgent: body.salesAgent })
     }
     const outcome =
       body.action === "link"

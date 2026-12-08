@@ -96,8 +96,10 @@ export function ProfileDialog({
   profile,
   candidates,
   defaultDocument,
+  salesAgent,
   onSaved,
   onDefaultDocumentChanged,
+  onSalesAgentChanged,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -106,12 +108,17 @@ export function ProfileDialog({
   profile: Profile | null
   candidates: Candidate[]
   defaultDocument: "proforma" | "quotation"
+  /** The franchise's own sales agent, or null to use the module default. */
+  salesAgent: string | null
   onSaved: (message: string) => void
   /** Saved on its own click, without closing the dialog. */
   onDefaultDocumentChanged: (value: "proforma" | "quotation") => void
+  onSalesAgentChanged: (value: string | null) => void
 }) {
   const { showToast } = useToast()
   const [documentType, setDocumentType] = React.useState(defaultDocument)
+  const [agent, setAgent] = React.useState(salesAgent ?? "")
+  const [savingAgent, setSavingAgent] = React.useState(false)
   const [mode, setMode] = React.useState<Mode>(profile?.source === "manual" ? "manual" : "bukku")
   const [draft, setDraft] = React.useState<ManualDraft>(() => toDraft(profile, companyName))
   const [query, setQuery] = React.useState("")
@@ -205,6 +212,23 @@ export function ProfileDialog({
     if (result) onSaved(savedMessage("Billing profile removed.", result.documentsRefreshed))
   }
 
+  async function saveAgent() {
+    const next = agent.trim() || null
+    setSavingAgent(true)
+    try {
+      const result = await send("PUT", { action: "set_sales_agent", salesAgent: next })
+      if (result) {
+        onSalesAgentChanged(next)
+        showToast(
+          next ? `Sales agent on this franchise's documents: ${next}.` : "This franchise uses the default sales agent.",
+          "success"
+        )
+      }
+    } finally {
+      setSavingAgent(false)
+    }
+  }
+
   const field = (key: ManualField, label: string, placeholder?: string) => (
     <div className="grid gap-1.5">
       <Label htmlFor={`bp-${key}`} className="text-xs">
@@ -273,6 +297,35 @@ export function ProfileDialog({
               { key: "quotation", label: "Quotation" },
             ]}
           />
+        </div>
+
+        <div className="grid gap-2 rounded-md border px-3 py-2.5">
+          <div className="flex min-w-0 flex-col">
+            <Label htmlFor="bp-sales-agent" className="text-sm">
+              Sales agent on documents
+            </Label>
+            <span className="text-muted-foreground text-xs">
+              Left blank, the default from Renewal Settings is printed. Saved on its own.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Input
+              id="bp-sales-agent"
+              value={agent}
+              onChange={(event) => setAgent(event.target.value)}
+              placeholder="Default sales agent"
+              maxLength={120}
+              className="h-8"
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || savingAgent || agent.trim() === (salesAgent ?? "")}
+              onClick={() => void saveAgent()}
+            >
+              {savingAgent ? "Saving…" : "Save"}
+            </Button>
+          </div>
         </div>
 
         <PillTabs<Mode>
