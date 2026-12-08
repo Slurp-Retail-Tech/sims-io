@@ -18,6 +18,8 @@ import { BILLING_PROFILE_HELP } from "@/lib/renewal/help-text"
 
 import { ColumnHeadings, Hint, PageHeader, Pill, PillTabs, plural, shortDateTime } from "../ui"
 import type { Tone } from "../ui"
+import { BillingSwitchesDialog } from "../billing-switches-dialog"
+import type { BillingSwitchesTarget } from "../billing-switches-dialog"
 import { ProfileDialog } from "./profile-dialog"
 import type { Candidate, Profile } from "./profile-dialog"
 
@@ -69,8 +71,17 @@ function standing(row: Row): { filter: Exclude<Filter, "all">; label: string; to
  * person to pick, link or type in, because the wrong SSM on an invoice is
  * worse than none.
  */
-export function BillingProfilesView({ canManage, initialSearch }: { canManage: boolean; initialSearch: string }) {
+export function BillingProfilesView({
+  canManage,
+  canManageSubscriptions,
+  initialSearch,
+}: {
+  canManage: boolean
+  canManageSubscriptions: boolean
+  initialSearch: string
+}) {
   const { showToast } = useToast()
+  const [switchesFor, setSwitchesFor] = React.useState<BillingSwitchesTarget | null>(null)
   const [rows, setRows] = React.useState<Row[]>([])
   const [contactCount, setContactCount] = React.useState(0)
   const [lastImportedAt, setLastImportedAt] = React.useState<string | null>(null)
@@ -287,7 +298,18 @@ export function BillingProfilesView({ canManage, initialSearch }: { canManage: b
                           <Pill tone={state.tone}>{state.label}</Pill>
                         </Hint>
                       </div>
-                      <div className="flex justify-end">
+                      <div className="flex justify-end gap-1">
+                        {canManageSubscriptions ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() =>
+                              setSwitchesFor({ franchiseId: row.franchiseId, label: row.companyName ?? `Franchise ${row.franchiseId}` })
+                            }
+                          >
+                            Switches
+                          </Button>
+                        ) : null}
                         {canManage ? (
                           <Button variant="ghost" size="sm" onClick={() => setEditing(row)}>
                             {row.profile ? "Edit" : row.candidates.length > 0 ? "Review" : "Add"}
@@ -307,6 +329,14 @@ export function BillingProfilesView({ canManage, initialSearch }: { canManage: b
           ) : null}
         </CardContent>
       </Card>
+
+      <BillingSwitchesDialog
+        target={switchesFor}
+        canManage={canManageSubscriptions}
+        onOpenChange={(open) => {
+          if (!open) setSwitchesFor(null)
+        }}
+      />
 
       {editing ? (
         <ProfileDialog
