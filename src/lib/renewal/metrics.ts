@@ -79,6 +79,25 @@ export function notRaisedStatusSql(): string {
   return NOT_RAISED_STATUSES.map((status) => `'${status}'`).join(", ")
 }
 
+/**
+ * The Overview funnel's raised, opened, reminded and sessions stages as SQL
+ * over `renewal_invoices i`. Every stage counts raised invoices only, the
+ * same set `engagementMetrics` uses for Analytics, so a later stage can never
+ * read more than raised and the two screens agree. No placeholders.
+ */
+export function overviewFunnelStagesSql(): string {
+  const raised = `i.status NOT IN (${notRaisedStatusSql()})`
+  return [
+    `SUM(${raised}) AS raised`,
+    `SUM(${raised} AND i.open_count > 0) AS opened`,
+    `SUM(${raised} AND EXISTS (SELECT 1 FROM renewal_dispatches d
+                    WHERE d.invoice_id = i.id AND d.status = 'sent'
+                      AND d.dispatch_type IN ('reminder_first','reminder_second','reminder_final'))) AS reminded`,
+    `SUM(${raised} AND EXISTS (SELECT 1 FROM renewal_payment_sessions s
+                    WHERE s.invoice_id = i.id AND s.cap_session_number IS NOT NULL)) AS sessions`,
+  ].join(",\n         ")
+}
+
 const raisedOnly = (invoices: readonly InvoiceFact[]): InvoiceFact[] =>
   invoices.filter((invoice) => isRaisedInvoice(invoice.status))
 

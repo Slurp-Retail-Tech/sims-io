@@ -37,11 +37,15 @@ import {
 } from "./invoices.ts"
 import type { InvoiceItemRecord, InvoiceRecord } from "./invoices.ts"
 import { toObjectKeySafeNumber } from "./numbering.ts"
+import { loadLineContexts } from "./line-contexts.ts"
+import type { BillingTerm } from "./plan-resolution.ts"
 import { buildSampleDocumentSource } from "./sample-document.ts"
 import type { SampleDocumentKind } from "./sample-document.ts"
 import { buildSellerBlock } from "./seller.ts"
 import type { SellerSettings } from "./seller.ts"
 import { loadRenewalSettings } from "./settings.ts"
+import { availableTermsForInvoice } from "./term-change.ts"
+import { howToPayText } from "./term-wording.ts"
 
 const log = createLogger("renewal:invoice-pdf")
 
@@ -102,6 +106,11 @@ async function documentFactsFor(
 
 export type DocumentOptions = {
   payLink: string | null
+  /**
+   * The terms the invoice can take (`availableTermsForInvoice`), so the HOW TO
+   * PAY sentence offers a choice only when there is one. Proformas only.
+   */
+  offeredTerms?: readonly BillingTerm[]
   /** The letterhead; see `sellerBlockFor`. */
   seller: RenewalDocument["seller"]
   /** The franchise's brand name for the heading; see `franchiseNameFor`. */
@@ -193,6 +202,10 @@ export function buildProformaDocument(
     content,
     seller: options.seller,
     payLink: kind === "proforma" ? options.payLink : null,
+    howToPay:
+      kind === "proforma"
+        ? howToPayText(options.offeredTerms ?? [], invoice.billingPlanSelected ?? items[0]?.billingPlan ?? "annually")
+        : null,
     closingNote: closingNoteFor(kind, options.proformaNumber ?? null, options.parentIssuedAs ?? null),
     logo: options.logo ?? null,
   }
@@ -229,6 +242,8 @@ export async function renderSampleDocumentPdf(sample: SampleDocumentKind): Promi
     content: buildDocumentContent(source),
     seller: sellerBlockFor(settings),
     payLink: kind === "proforma" ? buildRenewalLink("SAMPLE") : null,
+    // The sample is catalog-priced, so it offers both terms.
+    howToPay: kind === "proforma" ? howToPayText(["annually", "bi_annually"], "annually") : null,
     closingNote: closingNoteFor(kind, source.proformaNumber ?? null, source.issuedAs ?? null),
     logo: await loadDocumentLogo(),
   })
@@ -300,8 +315,17 @@ export async function ensureInvoicePdf(
     invoice.documentType === "tax_invoice" && invoice.parentInvoiceId
       ? await getInvoiceById(invoice.parentInvoiceId, db)
       : null
+  // The terms the merchant's page offers, so the printed sentence agrees with it.
+  const offeredTerms =
+    invoice.documentType === "proforma"
+      ? availableTermsForInvoice(
+          await loadLineContexts(invoice, items, db),
+          invoice.billingPlanSelected ?? items[0]?.billingPlan ?? "annually"
+        )
+      : []
   const document = buildProformaDocument(invoice, items, {
     payLink: invoice.renewalToken ? buildRenewalLink(invoice.renewalToken) : null,
+    offeredTerms,
     seller: sellerBlockFor(settings),
     franchiseName: facts.franchiseName,
     paymentTerm: facts.paymentTerm,

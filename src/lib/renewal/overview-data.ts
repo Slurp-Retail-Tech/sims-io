@@ -16,7 +16,7 @@ import { loadRenewalSettings } from "./settings.ts"
 import { buildSetupChecklist } from "./setup-checklist.ts"
 import type { SetupChecklist } from "./setup-checklist.ts"
 import { addDays } from "./invoice-build.ts"
-import { notRaisedStatusSql } from "./metrics.ts"
+import { overviewFunnelStagesSql } from "./metrics.ts"
 import { loadRenewalList } from "./renewal-list-data.ts"
 import type { ListFranchise } from "./renewal-list-data.ts"
 import { todayInAppZone } from "./app-date.ts"
@@ -76,12 +76,7 @@ export async function loadOverview(db: Queryable = getPool()): Promise<OverviewD
     ),
     db.query<RowDataPacket[]>(
       `SELECT
-         SUM(i.status NOT IN (${notRaisedStatusSql()})) AS raised,
-         SUM(i.status NOT IN (${notRaisedStatusSql()}) AND i.open_count > 0) AS opened,
-         SUM(EXISTS (SELECT 1 FROM renewal_dispatches d
-                      WHERE d.invoice_id = i.id AND d.status = 'sent'
-                        AND d.dispatch_type IN ('reminder_first','reminder_second','reminder_final'))) AS reminded,
-         SUM(EXISTS (SELECT 1 FROM renewal_payment_sessions s WHERE s.invoice_id = i.id AND s.cap_session_number IS NOT NULL)) AS sessions,
+         ${overviewFunnelStagesSql()},
          SUM(i.status = 'paid') AS paid,
          SUM(CASE WHEN i.status = 'paid' THEN i.total_amount ELSE 0 END) AS paid_amount,
          SUM(CASE WHEN i.status = 'paid' AND DATE(i.paid_at) >= ? AND DATE(i.paid_at) < ? THEN i.total_amount ELSE 0 END) AS paid_this_month,

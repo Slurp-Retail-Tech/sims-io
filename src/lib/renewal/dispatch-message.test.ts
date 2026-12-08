@@ -84,3 +84,20 @@ test("WhatsApp without a channel id is refused rather than sent blind", () => {
   })
   assert.deepEqual(result, { ok: false, reason: "No WhatsApp channel is configured." })
 })
+
+test("the other term is named only when the invoice can take it", () => {
+  assert.equal(variables.term, "1 year")
+  assert.equal(variables.totalCurrent, "RM2,400.00")
+  assert.equal(variables.otherTerm, "6 months")
+  assert.equal(variables.totalOther, "RM1,400.00")
+
+  // An agreed price for 6 months only: the page quotes six months alone.
+  const sixMonthOnly = buildTemplateVariables(
+    { ...facts, term: "bi_annually", termQuotes: [{ term: "bi_annually", totalMinor: 60000 }], totalMinor: 60000 },
+    { recipientName: "Nurul", today: "2026-09-23", graceDays: 30 }
+  )
+  assert.equal(sixMonthOnly.term, "6 months")
+  assert.equal(sixMonthOnly.totalCurrent, "RM600.00")
+  assert.equal(sixMonthOnly.otherTerm, null)
+  assert.equal(sixMonthOnly.totalOther, null)
+})

@@ -21,6 +21,9 @@ import { COLORS, PdfWriter, embedStandardFonts, wrapText } from "./layout.ts"
 
 export type RenewalDocumentKind = DocumentKind
 
+const HOW_TO_PAY_WITHOUT_TERMS =
+  "Open the secure renewal link below to review the outlets and pay online. The licence extends automatically once payment is confirmed."
+
 export type RenewalDocument = {
   kind: DocumentKind
   /** Used in the PDF title and footer. */
@@ -31,6 +34,11 @@ export type RenewalDocument = {
   seller: { name: string; lines: readonly string[] }
   /** The merchant-facing link, printed on a proforma so a paper copy still pays. */
   payLink?: string | null
+  /**
+   * The HOW TO PAY sentence over the link, naming only the terms the invoice
+   * can take (see `howToPayText`). Without it the sentence names no term.
+   */
+  howToPay?: string | null
   /** A line under the totals: what a paid document confirms. */
   closingNote?: string | null
   /** PNG bytes of the Slurp logo, drawn top left as on the page. Optional. */
@@ -164,11 +172,10 @@ export async function renderRenewalDocument(document: RenewalDocument): Promise<
     writer.rule()
     writer.moveDown(10)
     sectionLabel(writer, "HOW TO PAY")
-    writer.paragraph(
-      "Open the secure renewal link below to review the outlets, choose a 1-year or 6-month term and pay online. The licence extends automatically once payment is confirmed.",
-      writer.left,
-      { size: SIZE.body, color: COLORS.muted }
-    )
+    writer.paragraph(document.howToPay ?? HOW_TO_PAY_WITHOUT_TERMS, writer.left, {
+      size: SIZE.body,
+      color: COLORS.muted,
+    })
     writer.moveDown(2)
     writer.paragraph(document.payLink, writer.left, { size: SIZE.body, color: COLORS.accent })
     writer.moveDown(10)

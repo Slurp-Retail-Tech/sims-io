@@ -1609,13 +1609,45 @@ agreed on both terms keeps both. Catalog-priced outlets keep both terms (owner
 decision, 8 Dec 2026). `agreedTerms` / `agreedTermRefusal` /
 `chooseInvoiceTerm` in `plan-resolution.ts` carry the rule: `availableTerms`
 drops the uncovered term, so the `/renew` term picker offers the terms every
-line can be offered at; `repriceInvoiceForTerm` and `applyTermChange` refuse
+line can be offered at; `repriceInvoiceForTerm` and `decideTermChange` refuse
 the other term with `agreed_term_only`; manual renewal refuses it per outlet;
 and the cycle invoices on the assignment's default term when the agreed price
 covers it, otherwise on the term it does cover, logging why ("Invoice term
 overruled by the agreed price") and counting `termsOverruledByAgreedPrice`.
 A cycle group whose lines resolve to different terms is split by term
 (`splitGroupByTerm`). The Renewal List projects the same term.
+
+**Term changes are decided before anything is written (4.49.6).**
+`decideTermChange` (`term-change.ts`, pure) finds every refusal first:
+payability, the agreed-term rule, the terms every line can take and a full
+dry-run reprice. Only an `apply` decision supersedes the live payment session,
+puts a `payment_pending` invoice back to `issued` and writes the lines
+(`changeInvoiceTerm` in `term-change-actions.ts`, used by the staff
+**Override term** action and the public term API). A refused term leaves the
+invoice, its session and its status exactly as they were. The staff dialog
+offers only the terms `termOptionsForInvoice` accepts (returned as
+`termOptions` by `GET /api/renewals/invoices/[invoiceId]`) and names the
+reason for the others. The proforma's HOW TO PAY sentence and the reminder
+emails name only the terms the invoice can take (`term-wording.ts`,
+`availableTermsForInvoice`); the agreed-term refusal reads "This outlet's
+agreed price is for 1 year only." The WhatsApp reminder bodies are left as
+submitted to Meta: `renewal_reminder_first_v2` still says "choose a 1-year or
+6-month term" and the second says "{totalAnnual} at the 1-year term", so they
+need a resubmitted template before dispatch reaches an agreed-term outlet.
+
+**Overview funnel stages.** `overviewFunnelStagesSql` (`metrics.ts`) filters
+raised, opened, reminded and sessions by the same raised set
+(`NOT_RAISED_STATUSES`) Analytics uses, so no later stage can exceed raised.
+The Renewal List reads a created draft proforma as "Invoice raised", not
+"Not due".
+
+**SQL placeholder guard.** `src/lib/sql-placeholder-guard.test.ts` checks every
+INSERT's columns against each VALUES tuple and every query's `?` count against
+its parameters. It inlines `const` strings and numbers, follows SQL and
+parameter arrays held in `const`s, and counts spreads of literal arrays. Every
+statement it cannot check is printed by file:line with the reason, and each
+file has a budget of them: a new unchecked statement fails the test until it
+is made checkable or the budget is raised in the same change.
 
 **Amount mismatch recovery.** A gateway payment that does not match the
 invoice marks the session `paid`, leaves the invoice `payment_pending`, and

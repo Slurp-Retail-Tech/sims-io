@@ -14,7 +14,7 @@ import { listCallbacksForInvoice } from "@/lib/renewal/payment-callbacks"
 import { listPaymentProofs } from "@/lib/renewal/payment-proofs"
 import { listSessions } from "@/lib/renewal/payment-sessions"
 import { listExtensions } from "@/lib/renewal/post-payment"
-import { listLinkEvents } from "@/lib/renewal/public-invoice"
+import { listLinkEvents, termOptionsForInvoiceId } from "@/lib/renewal/public-invoice"
 
 import { INVOICES_MANAGE_PATH, INVOICES_VIEW_PATH } from "../helpers"
 
@@ -58,7 +58,7 @@ async function handleGet(
       return notFound("Invoice not found.")
     }
 
-    const [items, events, linkEvents, sessions, extensions, taxInvoice, callbacks, dispatches, proofs] = await Promise.all([
+    const [items, events, linkEvents, sessions, extensions, taxInvoice, callbacks, dispatches, proofs, termOptions] = await Promise.all([
       loadInvoiceItems(invoiceId),
       loadInvoiceEvents(invoiceId),
       listLinkEvents(invoiceId),
@@ -68,9 +68,11 @@ async function handleGet(
       listCallbacksForInvoice(invoiceId),
       listDispatchesForInvoice(invoiceId),
       invoice.documentType === "proforma" ? listPaymentProofs(invoiceId) : Promise.resolve([]),
+      // The terms "Override term" may offer, by the same rule as the switch.
+      termOptionsForInvoiceId(invoiceId),
     ])
 
-    return NextResponse.json({ invoice, items, events, linkEvents, sessions, extensions, taxInvoice, callbacks, dispatches, proofs })
+    return NextResponse.json({ invoice, items, events, linkEvents, sessions, extensions, taxInvoice, callbacks, dispatches, proofs, termOptions })
   } catch (error) {
     return serverError(
       "renewals/invoices/[invoiceId]",

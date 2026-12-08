@@ -13,6 +13,7 @@ import {
   percent,
   pricingMetrics,
   notRaisedStatusSql,
+  overviewFunnelStagesSql,
   renewalMetrics,
 } from "./metrics.ts"
 import type { CohortOutlet, InvoiceFact } from "./metrics.ts"
@@ -218,4 +219,24 @@ test("with nothing recorded, shares are empty rather than zero", () => {
 test("the reason total agrees with renewalMetrics' non-renewed count", () => {
   const cohort = [outlet({ state: "non_renewed", blocked: true }), outlet({ state: "non_renewed", nonRenewalReason: "other" })]
   assert.equal(nonRenewalMetrics(cohort).nonRenewed, renewalMetrics(cohort, []).nonRenewed)
+})
+
+test("every Overview funnel stage counts raised invoices only, like Analytics", () => {
+  // Review M3: reminded and sessions counted cancelled and superseded proformas,
+  // so the funnel could show more reminded than raised.
+  const stages = overviewFunnelStagesSql().split(/,\n\s*/)
+  const names = stages.map((stage) => /AS (\w+)$/.exec(stage)?.[1])
+  assert.deepEqual(names, ["raised", "opened", "reminded", "sessions"])
+  for (const stage of stages) {
+    assert.match(stage, /^SUM\(i\.status NOT IN \('cancelled', 'superseded'\)[ )]/, stage)
+  }
+  // Analytics filters the same two stages through the raised set.
+  const engagement = engagementMetrics([
+    invoice({ status: "superseded", reminded: true, hasSession: true }),
+    invoice({ status: "cancelled", reminded: true, hasSession: true }),
+    invoice({ status: "draft", reminded: true, hasSession: false }),
+  ])
+  assert.equal(engagement.invoicesRaised, 1)
+  assert.equal(engagement.reminded, 1)
+  assert.equal(engagement.sessionsStarted, 0)
 })

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import type { AssignmentRecord, PlanRecord } from "./plan-resolution.ts"
-import { agreedTermLine, availableTermsForInvoice, repriceInvoiceForTerm } from "./term-change.ts"
+import { agreedTermLine, availableTermsForInvoice, decideTermChange, repriceInvoiceForTerm, termOptionsForInvoice } from "./term-change.ts"
 import type { LineContext } from "./term-change.ts"
 
 const plan: PlanRecord = {
@@ -186,7 +186,7 @@ test("a term no line can be priced on is refused, naming the outlet", () => {
   assert.deepEqual(result, { ok: false, reason: "term_unavailable", outletId: "4" })
 })
 
-test("a switch whose repriced line would need approval is refused", () => {
+test("a switch whose repriced line would need approval is refused (yearly agreed price)", () => {
   // The yearly override is 40% off catalog: beyond the threshold, and it
   // was never approved, so the merchant cannot reach it by switching terms.
   const steep: AssignmentRecord = {
@@ -204,7 +204,7 @@ test("a switch whose repriced line would need approval is refused", () => {
   assert.deepEqual(result, { ok: false, reason: "requires_approval", outletId: "3" })
 })
 
-test("a switch onto an approved agreed price beyond the threshold is allowed", () => {
+test("a switch onto an approved agreed price beyond the threshold is allowed (yearly agreed price)", () => {
   // RM600.00 against RM1,200.00 is 50% off, and approved.
   const approved: AssignmentRecord = {
     ...assignment,
@@ -222,4 +222,163 @@ test("a switch onto an approved agreed price beyond the threshold is allowed", (
   if (!result.ok) return
   assert.equal(result.lines[0].effectiveMinor, 60000)
   assert.equal(result.lines[0].adjustmentMinor, -60000)
+})
+
+// The three tests below are the pre-4.49.4 originals, restored unchanged: they
+// switch onto a six-month agreed price, which the 4.49.5 rule still allows.
+
+test("an assignment override on the target term is honoured, with the adjustment recorded", () => {
+  const discounted: AssignmentRecord = {
+    ...assignment,
+    overridePriceBiAnnuallyMinor: 65000,
+    overrideReason: "Negotiated",
+    approvalStatus: "approved",
+  }
+  const result = repriceInvoiceForTerm({
+    lines: [line({ assignment: discounted })],
+    term: "bi_annually",
+    taxRatePercent: 0,
+    thresholdPercent: 15,
+  })
+  assert.ok(result.ok)
+  if (!result.ok) return
+  assert.equal(result.lines[0].effectiveMinor, 65000)
+  assert.equal(result.lines[0].adjustmentMinor, -5000)
+  assert.equal(result.lines[0].priceSource, "assignment_override")
+})
+
+test("a switch whose repriced line would need approval is refused", () => {
+  // The six-month override is 40% off catalog: beyond the threshold, and it
+  // was never approved, so the merchant cannot reach it by switching terms.
+  const steep: AssignmentRecord = {
+    ...assignment,
+    overridePriceBiAnnuallyMinor: 42000,
+    overrideReason: "Too steep",
+    approvalStatus: "pending",
+  }
+  const result = repriceInvoiceForTerm({
+    lines: [line({ assignment: steep })],
+    term: "bi_annually",
+    taxRatePercent: 0,
+    thresholdPercent: 15,
+  })
+  assert.deepEqual(result, { ok: false, reason: "requires_approval", outletId: "3" })
+})
+
+test("a switch onto an approved agreed price beyond the threshold is allowed", () => {
+  // RM350.00 against RM700.00 is 50% off; the approval covers both terms.
+  const approved: AssignmentRecord = {
+    ...assignment,
+    overridePriceAnnuallyMinor: 60000,
+    overridePriceBiAnnuallyMinor: 35000,
+    overrideReason: "Pilot price",
+    approvalStatus: "approved",
+  }
+  const result = repriceInvoiceForTerm({
+    lines: [line({ assignment: approved })],
+    term: "bi_annually",
+    taxRatePercent: 0,
+    thresholdPercent: 15,
+  })
+  assert.ok(result.ok)
+  if (!result.ok) return
+  assert.equal(result.lines[0].effectiveMinor, 35000)
+  assert.equal(result.lines[0].adjustmentMinor, -35000)
+})
+
+// M1: a term change is decided in full before any side effect. A refusal must
+// not supersede the merchant's live payment session or move the invoice back
+// to issued; only an `apply` decision carries those steps.
+
+function decide(overrides: Partial<Parameters<typeof decideTermChange>[0]> = {}): ReturnType<typeof decideTermChange> {
+  return decideTermChange({
+    invoice: { status: "payment_pending", dueDate: "2026-12-20" },
+    currentTerm: "annually",
+    lines: [line()],
+    term: "bi_annually",
+    hasLiveSession: true,
+    graceWindowDays: 7,
+    taxRatePercent: 0,
+    thresholdPercent: 15,
+    today: "2026-12-08",
+    ...overrides,
+  })
+}
+
+test("a refused agreed-term switch leaves the live session and the pending status alone", () => {
+  // Yearly agreed price, merchant mid-payment, staff try six months.
+  const agreedYearly: AssignmentRecord = { ...assignment, overridePriceAnnuallyMinor: 110000, overrideReason: "Agreed" }
+  const decision = decide({ lines: [line({ assignment: agreedYearly })] })
+  assert.deepEqual(decision, { kind: "refuse", reason: "agreed_term_only", outletId: "3" })
+  assert.ok(!("supersedeSession" in decision))
+  assert.ok(!("reopenInvoice" in decision))
+})
+
+test("every refusal is found before a session would be superseded", () => {
+  const steep: AssignmentRecord = {
+    ...assignment,
+    overridePriceAnnuallyMinor: 120000,
+    overridePriceBiAnnuallyMinor: 42000,
+    overrideReason: "Too steep",
+    approvalStatus: "pending",
+  }
+  const cases: Array<[string, ReturnType<typeof decideTermChange>]> = [
+    ["term_unavailable", decide({ lines: [line({ plan: annualOnly })] })],
+    ["requires_approval", decide({ lines: [line({ assignment: steep })] })],
+    // A line with no plan offers only the current term.
+    ["term_unavailable", decide({ lines: [line(), line({ itemId: "101", outletId: "4", plan: null })] })],
+    ["not_payable", decide({ invoice: { status: "payment_pending", dueDate: "2026-11-01" } })],
+    ["not_payable", decide({ invoice: { status: "cancelled", dueDate: "2026-12-20" } })],
+  ]
+  for (const [reason, decision] of cases) {
+    assert.equal(decision.kind, "refuse", reason)
+    if (decision.kind === "refuse") assert.equal(decision.reason, reason)
+  }
+})
+
+test("an unchanged term touches nothing, even with a live session", () => {
+  assert.deepEqual(decide({ term: "annually" }), { kind: "unchanged" })
+})
+
+test("an accepted switch supersedes the live session and reopens a pending invoice, in that order", () => {
+  const decision = decide()
+  assert.equal(decision.kind, "apply")
+  if (decision.kind !== "apply") return
+  assert.equal(decision.supersedeSession, true)
+  assert.equal(decision.reopenInvoice, true)
+  assert.equal(decision.fromTerm, "annually")
+  assert.equal(decision.repriced.totals.totalMinor, 70000)
+})
+
+test("an accepted switch with no live session supersedes nothing and keeps the status", () => {
+  const decision = decide({ hasLiveSession: false, invoice: { status: "issued", dueDate: "2026-12-20" } })
+  assert.equal(decision.kind, "apply")
+  if (decision.kind !== "apply") return
+  assert.equal(decision.supersedeSession, false)
+  assert.equal(decision.reopenInvoice, false)
+})
+
+test("the staff term options offer only the terms the switch would accept", () => {
+  const base = {
+    invoice: { status: "issued" as const, dueDate: "2026-12-20" },
+    currentTerm: "annually" as const,
+    currentTotalMinor: 120000,
+    graceWindowDays: 7,
+    taxRatePercent: 0,
+    thresholdPercent: 15,
+    today: "2026-12-08",
+  }
+  assert.deepEqual(termOptionsForInvoice({ ...base, lines: [line()] }), [
+    { term: "annually", current: true, refusal: null, totalMinor: 120000 },
+    { term: "bi_annually", current: false, refusal: null, totalMinor: 70000 },
+  ])
+  const agreedYearly: AssignmentRecord = { ...assignment, overridePriceAnnuallyMinor: 110000 }
+  assert.deepEqual(termOptionsForInvoice({ ...base, currentTotalMinor: 110000, lines: [line({ assignment: agreedYearly })] }), [
+    { term: "annually", current: true, refusal: null, totalMinor: 110000 },
+    { term: "bi_annually", current: false, refusal: "agreed_term_only", totalMinor: null },
+  ])
+  assert.equal(
+    termOptionsForInvoice({ ...base, lines: [line({ plan: annualOnly })] })[1].refusal,
+    "term_unavailable"
+  )
 })

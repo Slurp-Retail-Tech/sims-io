@@ -23,11 +23,14 @@ import { allocateInvoiceNumber } from "./numbering.ts"
 import { ACTIONS_SETTLED_BY_OFFLINE_PAYMENT, offlinePaymentRefusal } from "./offline-payment-rules.ts"
 import { applyTaxExclusive, sumMinor } from "./money.ts"
 import { confirmPayment, enqueuePostPayment } from "./payment-confirmation.ts"
-import { findLiveSession, supersedeOpenSessions } from "./payment-sessions.ts"
+import { supersedeOpenSessions } from "./payment-sessions.ts"
 import { runPostPayment } from "./post-payment.ts"
+import { changeInvoiceTerm } from "./term-change-actions.ts"
+import type { TermChangeResult } from "./term-change-actions.ts"
+import { agreedTermOnlyMessage } from "./term-wording.ts"
 import { requiresOverrideApproval, resolvePriceForLine } from "./plan-resolution.ts"
 import type { BillingTerm } from "./plan-resolution.ts"
-import { applyTermChange, loadInvoiceContextById } from "./public-invoice.ts"
+import { loadInvoiceContextById } from "./public-invoice.ts"
 import type { LoadedPublicInvoice } from "./public-invoice.ts"
 
 const log = createLogger("renewal:invoice-actions")
@@ -73,9 +76,10 @@ export async function voidInvoice(
 /**
  * Switch the term on the merchant's behalf.
  *
- * Same repricing as the public switch, recorded as a staff action. An open
- * session is superseded and the invoice returns to issued, because the amount
- * the gateway holds is no longer the amount owed.
+ * Same repricing as the public switch, recorded as a staff action. Only a
+ * change that will apply supersedes an open session and returns the invoice to
+ * issued, because the amount the gateway holds is no longer the amount owed.
+ * A refusal changes nothing.
  */
 export async function setInvoiceTerm(
   invoiceId: string,
@@ -88,31 +92,25 @@ export async function setInvoiceTerm(
     return { ok: false, status: 404, message: "Invoice not found." }
   }
 
-  const live = await findLiveSession(invoiceId, db)
-  if (live) {
-    await supersedeOpenSessions(invoiceId, db)
-    if (loaded.invoice.status === "payment_pending") {
-      await setInvoiceStatus(invoiceId, "issued", actorUserId, "Payment session superseded by a staff term change", db)
-    }
-  }
-
-  const outcome = await applyTermChange(loaded, term, {
-    hasOpenSession: false,
-    actor: "staff",
-    actorUserId,
-  })
-  if (outcome.ok || outcome.reason === "unchanged") {
+  // Decided in full before anything is touched: a refused term leaves the
+  // merchant's payment session and the invoice status as they were.
+  const outcome = await changeInvoiceTerm(
+    loaded,
+    term,
+    { actor: "staff", actorUserId, reopenReason: "Payment session superseded by a staff term change" },
+    db
+  )
+  if (outcome.ok) {
     return { ok: true }
   }
-  const messages: Record<string, string> = {
+  const messages: Record<Extract<TermChangeResult, { ok: false }>["reason"], string> = {
     not_payable: "This invoice can no longer be changed.",
     term_unavailable: "That term is not priced for every outlet on this invoice.",
-    agreed_term_only: "An outlet on this invoice has an agreed price for the other term only, and an agreed price is offered only on the terms it covers.",
+    agreed_term_only: agreedTermOnlyMessage(term, outcome.outletId ? { outletId: outcome.outletId } : "renewal"),
     requires_approval: "That term produces a price that needs override approval first.",
     no_plan: "A line on this invoice no longer resolves to a plan.",
-    payment_in_progress: "A payment is in progress.",
   }
-  return { ok: false, status: 409, message: messages[outcome.reason] ?? "Unable to change the term." }
+  return { ok: false, status: 409, message: messages[outcome.reason] }
 }
 
 export type CycleOverrideInput = {

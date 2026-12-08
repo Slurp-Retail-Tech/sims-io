@@ -33,16 +33,17 @@ import {
   recordEvent,
 } from "./invoices.ts"
 import type { ExtensionStatus, InvoiceItemRecord, InvoiceRecord, InvoiceStatus } from "./invoices.ts"
-import { getPlan, listAssignments } from "./plans.ts"
+import { loadLineContexts } from "./line-contexts.ts"
 import type { BillingTerm } from "./plan-resolution.ts"
 import { loadRenewalSettings } from "./settings.ts"
 import type { RenewalSettings } from "./settings.ts"
 import {
   availableTermsForInvoice,
+  decideTermChange,
   repriceInvoiceForTerm,
-  agreedTermLine,
+  termOptionsForInvoice,
 } from "./term-change.ts"
-import type { LineContext } from "./term-change.ts"
+import type { LineContext, TermChangeDecision, TermOption } from "./term-change.ts"
 import { todayInAppZone } from "./app-date.ts"
 import { isRenewalTokenShape, payabilityOf } from "./public-invoice-rules.ts"
 import type { Payability } from "./public-invoice-rules.ts"
@@ -199,44 +200,6 @@ async function loadInvoiceContext(
   return { invoice, items, lineContexts, settings, franchiseName, salesAgent, taxInvoice }
 }
 
-/**
- * Attach the plan and assignment each line was priced from.
- *
- * Superseded assignments are included on purpose: the line points at the
- * assignment that priced it, and that row may since have been replaced.
- */
-async function loadLineContexts(
-  invoice: InvoiceRecord,
-  items: readonly InvoiceItemRecord[],
-  db: Queryable
-): Promise<LineContext[]> {
-  const planIds = [...new Set(items.map((item) => item.planId).filter(Boolean))] as string[]
-  const plans = new Map(
-    (await Promise.all(planIds.map((id) => getPlan(id, db)))).flatMap((plan) =>
-      plan ? [[plan.id, plan] as const] : []
-    )
-  )
-  const assignments = new Map(
-    (
-      await listAssignments(
-        { franchiseId: invoice.franchiseId, includeSuperseded: true },
-        db
-      )
-    ).map((assignment) => [assignment.id, assignment] as const)
-  )
-
-  return items.map((item) => ({
-    itemId: item.id,
-    outletId: item.outletId,
-    plan: item.planId ? plans.get(item.planId) ?? null : null,
-    assignment: item.assignmentId ? assignments.get(item.assignmentId) ?? null : null,
-    cycleOverrideMinor: item.cycleOverrideMinor,
-    previousValidUntilDate: item.previousValidUntil
-      ? item.previousValidUntil.slice(0, 10)
-      : null,
-  }))
-}
-
 export function buildPublicView(
   loaded: LoadedPublicInvoice,
   payment: PublicPaymentState,
@@ -350,64 +313,74 @@ export function buildPublicView(
   }
 }
 
-export type TermChangeOutcome =
-  | { ok: true }
-  | {
-      ok: false
-      reason:
-        | "not_payable"
-        | "term_unavailable"
-        | "agreed_term_only"
-        | "requires_approval"
-        | "no_plan"
-        | "payment_in_progress"
-        | "unchanged"
-      outletId?: string | null
-    }
-
 /**
- * Switch the invoice to `term`, repricing every line.
+ * Decide a switch of the invoice to `term`, without writing anything.
  *
- * Refused while a payment session is open: the gateway holds the old amount
- * and a session for a different amount would have to replace it first. The
- * caller supersedes the session and calls again, or asks the merchant to
- * finish paying.
+ * See `decideTermChange`: every refusal is found before any side effect, so
+ * the caller supersedes a live payment session only when the change will be
+ * written. `changeInvoiceTerm` in `term-change-actions.ts` runs the steps.
  */
-export async function applyTermChange(
+export function decideInvoiceTermChange(
   loaded: LoadedPublicInvoice,
   term: BillingTerm,
-  options: { hasOpenSession: boolean; actor: "merchant" | "staff"; actorUserId?: string | null },
+  hasLiveSession: boolean,
   today: string = todayInAppZone()
-): Promise<TermChangeOutcome> {
+): TermChangeDecision {
   const { invoice, items, lineContexts, settings } = loaded
-  const currentTerm: BillingTerm = invoice.billingPlanSelected ?? items[0]?.billingPlan ?? "annually"
-
-  if (payabilityOf(invoice, settings.graceWindowDays, today) !== "payable") {
-    return { ok: false, reason: "not_payable" }
-  }
-  if (options.hasOpenSession) {
-    return { ok: false, reason: "payment_in_progress" }
-  }
-  if (term === currentTerm) {
-    return { ok: false, reason: "unchanged" }
-  }
-  const pinned = agreedTermLine(lineContexts, term)
-  if (pinned) {
-    return { ok: false, reason: "agreed_term_only", outletId: pinned.outletId }
-  }
-  if (!availableTermsForInvoice(lineContexts, currentTerm).includes(term)) {
-    return { ok: false, reason: "term_unavailable" }
-  }
-
-  const repriced = repriceInvoiceForTerm({
+  return decideTermChange({
+    invoice,
+    currentTerm: invoice.billingPlanSelected ?? items[0]?.billingPlan ?? "annually",
     lines: lineContexts,
     term,
+    hasLiveSession,
+    graceWindowDays: settings.graceWindowDays,
     taxRatePercent: settings.taxRatePercent,
     thresholdPercent: settings.overrideVarianceThresholdPct,
+    today,
   })
-  if (!repriced.ok) {
-    return { ok: false, reason: repriced.reason, outletId: repriced.outletId }
+}
+
+/**
+ * The terms the staff "Override term" dialog may offer for an invoice, by the
+ * same decision a switch makes. Null for a document that has no term to
+ * switch (a tax invoice).
+ */
+export async function termOptionsForInvoiceId(
+  invoiceId: string,
+  db: Queryable = getPool(),
+  today: string = todayInAppZone()
+): Promise<TermOption[] | null> {
+  const loaded = await loadInvoiceContextById(invoiceId, db)
+  if (!loaded || loaded.invoice.documentType !== "proforma") {
+    return null
   }
+  const { invoice, items, lineContexts, settings } = loaded
+  return termOptionsForInvoice({
+    invoice,
+    currentTerm: invoice.billingPlanSelected ?? items[0]?.billingPlan ?? "annually",
+    currentTotalMinor: invoice.totalMinor,
+    lines: lineContexts,
+    graceWindowDays: settings.graceWindowDays,
+    taxRatePercent: settings.taxRatePercent,
+    thresholdPercent: settings.overrideVarianceThresholdPct,
+    today,
+  })
+}
+
+/**
+ * Write a decided term change: reprice every line and the invoice totals,
+ * record it in the timeline, and re-render the stored document.
+ *
+ * The caller has already superseded any live session; this only writes the
+ * lines and the invoice.
+ */
+export async function commitTermChange(
+  loaded: LoadedPublicInvoice,
+  decision: Extract<TermChangeDecision, { kind: "apply" }>,
+  options: { actor: "merchant" | "staff"; actorUserId?: string | null }
+): Promise<void> {
+  const { invoice } = loaded
+  const { repriced } = decision
 
   await withTransaction(async (connection) => {
     for (const line of repriced.lines) {
@@ -451,7 +424,7 @@ export async function applyTermChange(
     )
 
     await recordEvent(connection, invoice.id, "term_changed", options.actorUserId ?? null, {
-      from: currentTerm,
+      from: decision.fromTerm,
       to: repriced.term,
       totalMinor: repriced.totals.totalMinor,
       by: options.actor,
@@ -465,8 +438,6 @@ export async function applyTermChange(
   } catch (error) {
     log.error("PDF re-render after term change failed", error, { invoiceId: invoice.id })
   }
-
-  return { ok: true }
 }
 
 export type LinkEventType =

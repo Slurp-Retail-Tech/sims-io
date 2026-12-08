@@ -182,3 +182,22 @@ test("profile writes: create, update only the book's own, fill only empty column
   assert.ok(order("billing_country") < order("billing_street"))
   assert.deepEqual(fill.values, ["BRN", "202001000101", "C1", "43000", "Selangor", "NO 1", "42", "9001"])
 })
+
+test("every builder statement passes one value per placeholder (the SQL guard cannot read these statically)", () => {
+  const placeholders = (sql: string): number => (sql.match(/\?/g) ?? []).length
+  const outlet = buildOutletUpdate(
+    CURRENT,
+    { isActive: false, billingHold: true, holdReason: "Closed", billedBy: "reseller", resellerName: "Contoh Reseller", shipToAddress: "NO 1" },
+    "77",
+    "9001"
+  )
+  assert.ok(outlet.sql)
+  assert.equal(placeholders(outlet.sql ?? ""), outlet.values.length)
+  const every = Object.fromEntries(PROFILE_COLUMNS.map(([field]) => [field, `x-${field}`]))
+  for (const fields of [every, { tin: "C1" }, {}]) {
+    for (const mode of ["create", "update", "fill"] as const) {
+      const write = buildProfileWrite(mode, "9001", fields, "42")
+      assert.equal(placeholders(write.sql), write.values.length, `${mode} with ${Object.keys(fields).length} fields`)
+    }
+  }
+})
