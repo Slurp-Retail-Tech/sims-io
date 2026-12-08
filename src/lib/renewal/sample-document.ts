@@ -25,6 +25,9 @@ export const SAMPLE_PO_NUMBER = "PO-SAMPLE-001"
 /** One 1-year licence, as the catalog prices it, in sen. */
 const SAMPLE_LINE_MINOR = 120_000
 
+/** The second sample outlet is on an agreed price below catalog, as many are. */
+const SAMPLE_AGREED_PRICE_MINOR = 100_000
+
 export function isSampleDocumentKind(value: string | null | undefined): value is SampleDocumentKind {
   return SAMPLE_DOCUMENT_KINDS.includes(value as SampleDocumentKind)
 }
@@ -35,11 +38,18 @@ export function isSampleDocumentKind(value: string | null | undefined): value is
  * `today` (YYYY-MM-DD) dates the document, so the preview looks current;
  * the outlets expire 15 days later, as the furthest default reminder has it.
  * `taxRatePercent` is the configured rate, so the tax line appears exactly
- * when it would on a real document.
+ * when it would on a real document. The three document-detail options are the
+ * configured (or as-typed) values, so empty ones print nothing.
  */
 export function buildSampleDocumentSource(
   sample: SampleDocumentKind,
-  options: { taxRatePercent: number; today: string }
+  options: {
+    taxRatePercent: number
+    today: string
+    paymentTerm?: string | null
+    salesAgent?: string | null
+    bankTransferRemarks?: string | null
+  }
 ): DocumentSource {
   const kind = sample === "quotation" ? "proforma" : sample
   const quotation = sample === "quotation"
@@ -47,18 +57,21 @@ export function buildSampleDocumentSource(
   const periodEnd = addYears(expiry, 1)
   const paid = kind !== "proforma"
 
-  const subtotalMinor = SAMPLE_LINE_MINOR * 2
+  const secondAmount = SAMPLE_AGREED_PRICE_MINOR
+  const subtotalMinor = SAMPLE_LINE_MINOR + secondAmount
   const taxMinor = Math.round((subtotalMinor * options.taxRatePercent) / 100)
 
-  const line = (outletId: string, outletName: string) => ({
+  const line = (outletId: string, outletName: string, shipToAddress: string, amountMinor: number) => ({
     outletId,
     outletName,
     licensePlan: "Sample Plan",
     previousValidUntil: expiry,
     newValidUntil: paid ? periodEnd : null,
     catalogMinor: SAMPLE_LINE_MINOR,
-    adjustmentMinor: 0,
-    amountMinor: SAMPLE_LINE_MINOR,
+    // The difference stays in the data; no document prints it.
+    adjustmentMinor: amountMinor - SAMPLE_LINE_MINOR,
+    amountMinor,
+    shipToAddress,
   })
 
   return {
@@ -76,6 +89,12 @@ export function buildSampleDocumentSource(
     paidVia: paid ? "commercepay" : null,
     paymentReference: paid ? "SAMPLE-REF-0001" : null,
     companyName: "Sample Merchant Sdn Bhd",
+    // The heading and the meta block: the brand, the outlet, the term and the
+    // agent, so the preview shows where the finance team's fields land.
+    franchiseName: "Sample Franchise",
+    paymentTerm: options.paymentTerm ?? null,
+    salesAgent: options.salesAgent ?? null,
+    bankTransferRemarks: options.bankTransferRemarks ?? null,
     // Made-up registration details, so the preview shows where SSM and TIN print.
     billTo: {
       legalName: "Sample Merchant Sdn Bhd",
@@ -89,6 +108,8 @@ export function buildSampleDocumentSource(
       state: "Wilayah Persekutuan Kuala Lumpur",
       postcode: "50000",
       country: "MY",
+      picName: "Sample PIC",
+      picPhone: "012-345 6789",
     },
     franchiseId: "SAMPLE",
     paymentEmail: "accounts@example.com",
@@ -97,7 +118,10 @@ export function buildSampleDocumentSource(
     term: "annually",
     periodEnd,
     currencyCode: "MYR",
-    lines: [line("SAMPLE-1", "Sample Outlet One"), line("SAMPLE-2", "Sample Outlet Two")],
+    lines: [
+      line("SAMPLE-1", "Sample Outlet One", "101, Jalan Sampel 1\nTaman Contoh\n50000 Kuala Lumpur", 0),
+      line("SAMPLE-2", "Sample Outlet Two", "202, Jalan Sampel 2\nTaman Contoh\n50000 Kuala Lumpur", SAMPLE_AGREED_PRICE_MINOR),
+    ],
     totals: {
       subtotalMinor,
       taxRatePercent: options.taxRatePercent,

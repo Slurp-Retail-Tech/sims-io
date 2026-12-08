@@ -39,6 +39,13 @@ export type BillToDetails = {
   state: string | null
   postcode: string | null
   country: string | null
+  /**
+   * The renewal PIC printed under Bill To, snapshotted onto the document when
+   * it was issued so a later change of contact does not rewrite it. Optional:
+   * billing profiles never carry them, only invoices do.
+   */
+  picName?: string | null
+  picPhone?: string | null
 }
 
 export type DocumentSourceLine = {
@@ -52,6 +59,11 @@ export type DocumentSourceLine = {
   catalogMinor: number | null
   adjustmentMinor: number
   amountMinor: number
+  /**
+   * The outlet's street address, snapshotted on the line when the document was
+   * issued. Null or blank omits the address under Ship To.
+   */
+  shipToAddress?: string | null
 }
 
 /** Everything a document needs, from either the public view or the database. */
@@ -76,10 +88,21 @@ export type DocumentSource = {
   paidVia: "commercepay" | "manual" | null
   paymentReference: string | null
   companyName: string | null
+  /**
+   * The franchise's brand name from the POS merchant record (`merchants.name`),
+   * which the heading names. Falls back to the company name on old rows.
+   */
+  franchiseName?: string | null
   /** The billing profile snapshotted on the document; null prints the company name alone. */
   billTo?: BillToDetails | null
   franchiseId: string
   paymentEmail: string | null
+  /** The payment term printed in the meta block, e.g. NET30. Null prints no row. */
+  paymentTerm?: string | null
+  /** The sales agent printed in the meta block. Null prints no row. */
+  salesAgent?: string | null
+  /** Bank transfer details for the remarks block, one printed line per line. */
+  bankTransferRemarks?: string | null
   isGrouped: boolean
   outletCount: number
   term: string
@@ -97,8 +120,12 @@ export type DocumentLineRow = {
   no: string
   description: string
   outlet: string
+  /**
+   * The outlet's street address, printed under the description on a grouped
+   * invoice only: a single-outlet document prints it once, under Ship To.
+   */
+  address: string | null
   duration: string
-  adjustmentNote: string | null
   qty: string
   unitPrice: string
   amount: string
@@ -117,6 +144,8 @@ export type DocumentContent = {
   tax: string
   totalLabel: string
   total: string
+  /** Bank transfer details, one printed line per line; empty hides the block. */
+  remarksLines: readonly string[]
   termsLines: readonly string[]
 }
 
@@ -144,7 +173,7 @@ export function documentLabel(issuedAs: IssuedAs | null | undefined): string {
 }
 
 const TERM_LABELS: Record<string, string> = { annually: "1 year", bi_annually: "6 months" }
-const TERM_DOC_LABELS: Record<string, string> = { annually: "YEARLY", bi_annually: "BI-ANNUAL" }
+const TERM_DOC_LABELS: Record<string, string> = { annually: "YEARLY", bi_annually: "HALF-YEARLY" }
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 /** `RM 8,400.00`, spaced as the design writes it. */
@@ -174,12 +203,24 @@ export function docLongDate(value: string | null | undefined): string {
   return `${Number(match[3])} ${MONTHS[Number(match[2]) - 1] ?? match[2]} ${match[1]}`
 }
 
-function signedMoney(minor: number, currency: string): string {
-  if (minor === 0) {
-    return docMoney(0, currency)
+/**
+ * The same date as `08/10/2026`, the form the finance team writes it in.
+ * Read literally, never through `Date`, so no timezone can shift it.
+ */
+export function docShortDate(value: string | null | undefined): string {
+  if (!value) {
+    return "—"
   }
-  const formatted = docMoney(Math.abs(minor), currency)
-  return minor < 0 ? `-${formatted}` : `+${formatted}`
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value)
+  if (!match) {
+    return value
+  }
+  return `${match[3]}/${match[2]}/${match[1]}`
+}
+
+/** `30 JAN 2025 - 30 JAN 2026`, as the manual document writes the subscription period. */
+function docPeriod(start: string | null | undefined, end: string | null | undefined): string {
+  return `${docLongDate(start).toUpperCase()} - ${docLongDate(end).toUpperCase()}`
 }
 
 function termDocLabel(term: string): string {
@@ -204,6 +245,30 @@ export function registrationLine(details: BillToDetails): string | null {
   return `${label} ${first}${second && second !== first ? ` (${second})` : ""}`
 }
 
+/** One free-text address line: trimmed, no trailing or leading commas, no blank lines. */
+function cleanAddressLine(line: string): string | null {
+  const trimmed = line.trim().replace(/[\s,]+$/, "").replace(/^[\s,]+/, "")
+  // Bukku's cells and the renewal book both carry "Email: …" lines; an address
+  // block is not the place for one.
+  return trimmed.length > 0 && !trimmed.includes("@") ? trimmed : null
+}
+
+/**
+ * A free-text address as printed lines, at most four: the same rule Bill To
+ * uses, without postcode/city/state appended, for an address already written
+ * out in full by the renewal book.
+ */
+export function printedAddressLines(text: string | null | undefined): string[] {
+  const lines = (text ?? "")
+    .split(/\r?\n/)
+    .map(cleanAddressLine)
+    .filter((line): line is string => line !== null)
+  if (lines.length <= 4) {
+    return lines
+  }
+  return [...lines.slice(0, 3), lines.slice(3).join(", ")]
+}
+
 /**
  * The billing address as printed lines, at most four.
  *
@@ -215,8 +280,8 @@ export function registrationLine(details: BillToDetails): string | null {
 export function addressLines(details: BillToDetails): string[] {
   const street = (details.street ?? "")
     .split(/\r?\n/)
-    .map((line) => line.trim().replace(/[\s,]+$/, "").replace(/^[\s,]+/, ""))
-    .filter((line) => line.length > 0 && !line.includes("@"))
+    .map(cleanAddressLine)
+    .filter((line): line is string => line !== null)
   const lines = [...street]
   const written = street.join(" ").toUpperCase()
   const locality = [details.postcode, details.city]
@@ -248,7 +313,11 @@ export function buildBillTo(source: DocumentSource): { name: string; lines: stri
     if (registration) lines.push(registration)
     if (details.tin?.trim()) lines.push(`TIN ${details.tin.trim()}`)
     if (details.sstNo?.trim()) lines.push(`SST ${details.sstNo.trim()}`)
+    // The person the renewal is addressed to, as the manual document prints
+    // them: name, then the address, then the number to call.
+    if (details.picName?.trim()) lines.push(details.picName.trim())
     lines.push(...addressLines(details))
+    if (details.picPhone?.trim()) lines.push(details.picPhone.trim())
   }
   if (source.paymentEmail) {
     lines.push(source.paymentEmail)
@@ -257,42 +326,75 @@ export function buildBillTo(source: DocumentSource): { name: string; lines: stri
 }
 
 export function buildShipTo(source: DocumentSource): { name: string; lines: string[] } {
-  const outletNames = source.lines.map((line) => line.outletName ?? `Outlet ${line.outletId}`)
-  if (source.isGrouped) {
+  const outletName = (line: DocumentSourceLine): string => line.outletName ?? `Outlet ${line.outletId}`
+
+  if (source.isGrouped && source.lines.length > 1) {
+    // Every outlet already names itself, and gives its own address, on its
+    // line below. Repeating twenty of them here buried the line items pages
+    // deep, so the grouped block only counts them.
     return {
-      name: `Outlet: ${source.outletCount} outlets, grouped`,
-      lines: [outletNames.join(" · "), `FID ${source.franchiseId}`],
+      name: `${source.outletCount} outlets (see items)`,
+      lines: [`FID ${source.franchiseId}`],
     }
   }
+
   const only = source.lines[0]
   return {
-    name: `Outlet: ${outletNames[0] ?? `outlet ${only?.outletId ?? ""}`}`,
-    lines: [`OID ${only?.outletId ?? "—"}`, `FID ${source.franchiseId}`],
+    name: `Outlet Name: ${only ? outletName(only) : "—"}`,
+    // Null on an outlet with no address on file, and on every document issued
+    // before the column existed, so the line is simply left out.
+    lines: [...printedAddressLines(only?.shipToAddress), `OID ${only?.outletId ?? "—"}`, `FID ${source.franchiseId}`],
   }
 }
 
+/** The one licence plan on the invoice, when every line shares it. */
+function sharedLicensePlan(source: DocumentSource): string | null {
+  const plans = [
+    ...new Set(
+      source.lines
+        .map((line) => (line.licensePlan ?? "").trim().toUpperCase())
+        .filter((plan) => plan.length > 0)
+    ),
+  ]
+  return plans.length === 1 ? plans[0] : null
+}
+
 export function buildDocTitle(source: DocumentSource, suffix?: string): string {
-  const who = billToName(source).toUpperCase()
-  const outlets = `${source.outletCount} ${source.outletCount === 1 ? "OUTLET" : "OUTLETS"}`
-  return `(RN) ${who} @ ${outlets} - SLURP! LICENSE RENEWAL (${termDocLabel(source.term)})${suffix ? ` - ${suffix}` : ""}`
+  // The manual document heads with the franchise's trading name and the
+  // outlet, not the billing entity: the merchant recognises the outlet.
+  const who = (source.franchiseName?.trim() || billToName(source)).toUpperCase()
+  const where =
+    source.isGrouped || source.lines.length !== 1
+      ? `${source.outletCount} ${source.outletCount === 1 ? "OUTLET" : "OUTLETS"}`
+      : (source.lines[0]?.outletName ?? `OUTLET ${source.lines[0]?.outletId ?? "—"}`).toUpperCase()
+  const plan = sharedLicensePlan(source)
+  const product = plan ? `SLURP! ${plan} LICENSE RENEWAL` : "SLURP! LICENSE RENEWAL"
+  return `(RN) ${who} @ ${where} - ${product} (${termDocLabel(source.term)})${suffix ? ` - ${suffix}` : ""}`
 }
 
 export function buildDocLines(source: DocumentSource): DocumentLineRow[] {
   const term = termDocLabel(source.term)
+  // A single-outlet document prints its address once, under Ship To; a
+  // grouped one prints each outlet's address on its own line.
+  const addressOnLine = source.isGrouped && source.lines.length > 1
   return source.lines.map((line, index) => {
     const plan = (line.licensePlan ?? "SLURP").toUpperCase()
     // Before the licence is extended the line has no new expiry yet; the
     // invoice's projected period end is the date the term selector shows.
     const periodEnd = line.newValidUntil ?? source.periodEnd
+    const address = addressOnLine ? printedAddressLines(line.shipToAddress).join(", ") : ""
     return {
       key: line.outletId,
       no: String(index + 1),
       description: `(RN) SLURP! ${plan} LICENSE RENEWAL (${term})`,
       outlet: `${(line.outletName ?? `OUTLET ${line.outletId}`).toUpperCase()} · OID ${line.outletId}`,
-      duration: `Subscription period: ${docLongDate(line.previousValidUntil).toUpperCase()} – ${docLongDate(periodEnd).toUpperCase()}`,
-      adjustmentNote: line.adjustmentMinor !== 0 ? `Adjustment ${signedMoney(line.adjustmentMinor, source.currencyCode)}` : null,
+      address: address || null,
+      duration: `SUBSCRIPTION DURATION: ${docPeriod(line.previousValidUntil, periodEnd)}`,
       qty: "1",
-      unitPrice: docMoney(line.catalogMinor ?? line.amountMinor, source.currencyCode),
+      // The price actually charged, which is the agreed price. The catalog
+      // price and the difference stay in the data; no document prints
+      // "catalog minus adjustment" any more.
+      unitPrice: docMoney(line.amountMinor, source.currencyCode),
       amount: docMoney(line.amountMinor, source.currencyCode),
     }
   })
@@ -300,6 +402,18 @@ export function buildDocLines(source: DocumentSource): DocumentLineRow[] {
 
 function paymentMethod(source: DocumentSource): string {
   return source.paidVia === "manual" ? "Bank transfer" : "CommercePay"
+}
+
+/** The payment term row, e.g. NET30. Hidden when no term is configured. */
+function paymentTermRow(source: Pick<DocumentSource, "paymentTerm">): DocMetaRow[] {
+  const term = source.paymentTerm?.trim()
+  return term ? [{ label: "Payment Term", value: term }] : []
+}
+
+/** The sales agent row. Hidden when nobody is named, per document or per franchise. */
+function salesAgentRow(source: Pick<DocumentSource, "salesAgent">): DocMetaRow[] {
+  const agent = source.salesAgent?.trim()
+  return agent ? [{ label: "Sales Agent", value: agent }] : []
 }
 
 export function buildDocMeta(source: DocumentSource): DocMetaRow[] {
@@ -311,9 +425,12 @@ export function buildDocMeta(source: DocumentSource): DocMetaRow[] {
       return [
         { label: "No.", value: source.invoiceNumber, mono: true },
         ...po,
-        { label: "Date", value: docLongDate(source.issueDate) },
+        // dd/mm/yyyy, as the finance team writes it on the manual document.
+        { label: "Date", value: docShortDate(source.issueDate) },
+        ...paymentTermRow(source),
+        ...salesAgentRow(source),
         // A quotation is an offer: its due date is how long the price holds.
-        { label: quotation ? "Valid until" : "Due date", value: docLongDate(source.dueDate) },
+        { label: quotation ? "Valid until" : "Due date", value: docShortDate(source.dueDate) },
         { label: "Term", value: TERM_LABELS[source.term] ?? source.term },
       ]
     case "receipt":
@@ -321,7 +438,9 @@ export function buildDocMeta(source: DocumentSource): DocMetaRow[] {
         { label: "No.", value: source.invoiceNumber, mono: true },
         ...po,
         { label: "Tax invoice", value: source.taxInvoiceNumber ?? "Pending", mono: Boolean(source.taxInvoiceNumber) },
-        { label: "Date", value: docLongDate(source.paidAt) },
+        { label: "Date", value: docShortDate(source.paidAt) },
+        ...paymentTermRow(source),
+        ...salesAgentRow(source),
         { label: "Method", value: paymentMethod(source) },
         ...reference,
       ]
@@ -332,11 +451,27 @@ export function buildDocMeta(source: DocumentSource): DocMetaRow[] {
           ? [{ label: quotation ? "Quotation" : "Proforma", value: source.proformaNumber, mono: true }]
           : []),
         ...po,
-        { label: "Date", value: docLongDate(source.issueDate) },
+        { label: "Date", value: docShortDate(source.issueDate) },
+        ...paymentTermRow(source),
+        ...salesAgentRow(source),
         { label: "Method", value: paymentMethod(source) },
         ...reference,
       ]
   }
+}
+
+/**
+ * Bank transfer details as printed lines: one per line typed, blank lines
+ * dropped, at most the eight the settings validator accepts. An email address
+ * in here is meaningful (where to send proof of payment), so nothing is
+ * filtered but blank lines.
+ */
+export function bankRemarkLines(text: string | null | undefined): string[] {
+  return (text ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .slice(0, 8)
 }
 
 /** The whole document, in reading order. */
@@ -355,6 +490,10 @@ export function buildDocumentContent(source: DocumentSource): DocumentContent {
     tax: docMoney(source.totals.taxMinor, currency),
     totalLabel: source.kind === "proforma" ? "Total due" : "Total paid",
     total: docMoney(source.totals.totalMinor, currency),
+    // Payment is still being asked for on the pre-payment document only, so
+    // that is where the bank transfer instructions belong; a receipt or tax
+    // invoice records a payment already made.
+    remarksLines: source.kind === "proforma" ? bankRemarkLines(source.bankTransferRemarks) : [],
     termsLines: RENEWAL_TERMS_LINES,
   }
 }

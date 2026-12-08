@@ -32,6 +32,9 @@ export type SettingsPatchInput = {
   sellerRegistrationNo?: unknown
   sellerAddress?: unknown
   sellerContact?: unknown
+  paymentTerm?: unknown
+  bankTransferRemarks?: unknown
+  defaultSalesAgent?: unknown
 }
 
 export type SettingsPatch = {
@@ -58,6 +61,12 @@ export type SettingsPatch = {
   sellerAddress?: string | null
   /** Newline-separated; phone, email, website, one per line. */
   sellerContact?: string | null
+  /** Printed in the meta block, e.g. NET30. Null prints no row. */
+  paymentTerm?: string | null
+  /** Bank transfer details for the remarks block. Newline-separated; null hides it. */
+  bankTransferRemarks?: string | null
+  /** The sales agent named on every document, unless the franchise names its own. */
+  defaultSalesAgent?: string | null
 }
 
 export type FieldError = { field: string; message: string }
@@ -294,6 +303,22 @@ export function validateSettingsPatch(input: SettingsPatchInput): SettingsValida
   if (input.sellerContact !== undefined) {
     const value = optionalLines(input.sellerContact, "sellerContact", 500, 4, errors)
     if (value !== undefined) patch.sellerContact = value
+  }
+
+  // What the finance team's manual proforma adds: a payment term, a named
+  // sales agent, and bank transfer details for merchants who do not pay
+  // online. Every one of them is optional, and an empty value prints nothing.
+  if (input.paymentTerm !== undefined) {
+    const value = optionalText(input.paymentTerm, "paymentTerm", 40, errors)
+    if (value !== undefined) patch.paymentTerm = value
+  }
+  if (input.defaultSalesAgent !== undefined) {
+    const value = optionalText(input.defaultSalesAgent, "defaultSalesAgent", 120, errors)
+    if (value !== undefined) patch.defaultSalesAgent = value
+  }
+  if (input.bankTransferRemarks !== undefined) {
+    const value = optionalLines(input.bankTransferRemarks, "bankTransferRemarks", 1000, 8, errors)
+    if (value !== undefined) patch.bankTransferRemarks = value
   }
 
   if (errors.length > 0) {

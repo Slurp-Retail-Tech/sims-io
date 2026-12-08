@@ -52,6 +52,12 @@ export type RenewalSettings = {
   sellerAddress: string | null
   /** Newline-separated contact lines. */
   sellerContact: string | null
+  /** The payment term printed in a document's meta block, e.g. NET30. Null prints no row. */
+  paymentTerm: string | null
+  /** Bank transfer details, one printed line per line. Null hides the remarks block. */
+  bankTransferRemarks: string | null
+  /** The sales agent named on every document. A franchise can name its own. */
+  defaultSalesAgent: string | null
   updatedAt: string | null
 }
 
@@ -82,6 +88,9 @@ export const DEFAULT_RENEWAL_SETTINGS: RenewalSettings = {
   sellerRegistrationNo: null,
   sellerAddress: null,
   sellerContact: null,
+  paymentTerm: null,
+  bankTransferRemarks: null,
+  defaultSalesAgent: null,
   updatedAt: null,
 }
 
@@ -107,6 +116,9 @@ type SettingsRow = RowDataPacket & {
   seller_registration_no: string | null
   seller_address: string | null
   seller_contact: string | null
+  payment_term: string | null
+  bank_transfer_remarks: string | null
+  default_sales_agent: string | null
   updated_at: string | null
 }
 
@@ -122,6 +134,7 @@ export async function loadRenewalSettings(
             respondio_whatsapp_channel_id, bukku_description_format,
             bukku_account_code, bukku_tax_code, bukku_classification_code,
             seller_name, seller_registration_no, seller_address, seller_contact,
+            payment_term, bank_transfer_remarks, default_sales_agent,
             updated_at
        FROM renewal_settings WHERE id = 1`
   )
@@ -153,6 +166,9 @@ export async function loadRenewalSettings(
     sellerRegistrationNo: row.seller_registration_no,
     sellerAddress: row.seller_address,
     sellerContact: row.seller_contact,
+    paymentTerm: row.payment_term,
+    bankTransferRemarks: row.bank_transfer_remarks,
+    defaultSalesAgent: row.default_sales_agent,
     updatedAt: row.updated_at,
   }
 }
@@ -196,6 +212,9 @@ export async function saveRenewalSettings(
     ["sellerRegistrationNo", "seller_registration_no", (value: string | null) => value],
     ["sellerAddress", "seller_address", (value: string | null) => value],
     ["sellerContact", "seller_contact", (value: string | null) => value],
+    ["paymentTerm", "payment_term", (value: string | null) => value],
+    ["bankTransferRemarks", "bank_transfer_remarks", (value: string | null) => value],
+    ["defaultSalesAgent", "default_sales_agent", (value: string | null) => value],
   ]
 
   for (const [field, column, encode] of columns) {

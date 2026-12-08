@@ -40,6 +40,8 @@ export type BillingProfileRow = {
   outletCount: number
   /** What the nightly cycle issues for this franchise. */
   defaultDocument: IssuedAs
+  /** The sales agent printed on this franchise's documents; null uses the default. */
+  salesAgent: string | null
   profile: BillingProfile | null
   /** For a franchise with no profile: the contacts the matcher could not choose between. */
   candidates: Array<{ contactCode: string; legalName: string; registrationNo: string | null; tin: string | null }>
@@ -160,12 +162,22 @@ export async function refreshOpenDocuments(
   const [result] = await db.query<ResultSetHeader>(
     `UPDATE renewal_invoices i
        LEFT JOIN renewal_billing_profiles p ON p.franchise_id = i.franchise_id
-        SET i.bill_to_json = CASE WHEN p.id IS NULL THEN NULL ELSE JSON_OBJECT(
+        SET i.bill_to_json = CASE
+              WHEN p.id IS NULL
+               AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(i.bill_to_json, '$.picName')), 'null') IS NULL
+               AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(i.bill_to_json, '$.picPhone')), 'null') IS NULL
+              THEN NULL
+              ELSE JSON_OBJECT(
               'bukkuContactCode', p.bukku_contact_code, 'legalName', p.legal_name,
               'regNoType', p.reg_no_type, 'registrationNo', p.registration_no,
               'oldRegistrationNo', p.old_registration_no, 'tin', p.tin, 'sstNo', p.sst_no,
               'street', p.billing_street, 'city', p.billing_city, 'state', p.billing_state,
-              'postcode', p.billing_postcode, 'country', p.billing_country) END,
+              'postcode', p.billing_postcode, 'country', p.billing_country,
+              -- The PIC is snapshotted at issue and is not part of the profile,
+              -- so a profile edit keeps the person the document was sent to.
+              -- NULLIF turns a stored JSON null back into SQL NULL.
+              'picName', NULLIF(JSON_UNQUOTE(JSON_EXTRACT(i.bill_to_json, '$.picName')), 'null'),
+              'picPhone', NULLIF(JSON_UNQUOTE(JSON_EXTRACT(i.bill_to_json, '$.picPhone')), 'null')) END,
             i.pdf_object_key = NULL
       WHERE i.franchise_id IN (${franchiseIds.map(() => "?").join(", ")})
         AND i.document_type = 'proforma'
@@ -457,7 +469,7 @@ export async function listBillingProfiles(db: Queryable = getPool()): Promise<{
 }> {
   const [franchiseRows] = await db.query<RowDataPacket[]>(
     `SELECT s.franchise_id, MAX(s.company_name) AS company_name, COUNT(*) AS outlet_count,
-            MAX(f.default_document) AS default_document
+            MAX(f.default_document) AS default_document, MAX(f.sales_agent) AS sales_agent
        FROM outlet_subscriptions s
        LEFT JOIN renewal_franchise_settings f ON f.franchise_id = s.franchise_id
       WHERE s.deleted_at IS NULL
@@ -492,6 +504,7 @@ export async function listBillingProfiles(db: Queryable = getPool()): Promise<{
       companyName: row.company_name === null ? null : String(row.company_name),
       outletCount: Number(row.outlet_count),
       defaultDocument: (row.default_document === "quotation" ? "quotation" : "proforma") as IssuedAs,
+      salesAgent: row.sales_agent === null || row.sales_agent === undefined ? null : String(row.sales_agent),
       profile: profiles.get(franchiseId) ?? null,
       candidates: codes
         .map((code) => contacts.get(code))
@@ -616,5 +629,42 @@ export async function setDefaultDocument(
      ON DUPLICATE KEY UPDATE default_document = VALUES(default_document),
                              updated_by_user_id = VALUES(updated_by_user_id)`,
     [franchiseId, defaultDocument, userId]
+  )
+}
+
+/**
+ * The sales agent a franchise's documents name: its own, falling back to the
+ * module default. Null when neither is set, and the meta row is then hidden.
+ */
+export async function salesAgentForFranchise(
+  franchiseId: string,
+  fallback: string | null,
+  db: Queryable = getPool()
+): Promise<string | null> {
+  const [rows] = await db.query<RowDataPacket[]>(
+    `SELECT sales_agent FROM renewal_franchise_settings WHERE franchise_id = ?`,
+    [franchiseId]
+  )
+  const own = (rows[0] as { sales_agent?: string | null } | undefined)?.sales_agent?.trim()
+  if (own) {
+    return own
+  }
+  const byDefault = fallback?.trim()
+  return byDefault ? byDefault : null
+}
+
+/** Name the sales agent on this franchise's documents, or clear it back to the default. */
+export async function setSalesAgent(
+  franchiseId: string,
+  salesAgent: string | null,
+  userId: string | null,
+  db: Queryable = getPool()
+): Promise<void> {
+  await db.query<ResultSetHeader>(
+    `INSERT INTO renewal_franchise_settings (franchise_id, sales_agent, updated_by_user_id)
+     VALUES (?, ?, ?)
+     ON DUPLICATE KEY UPDATE sales_agent = VALUES(sales_agent),
+                             updated_by_user_id = VALUES(updated_by_user_id)`,
+    [franchiseId, salesAgent?.trim() || null, userId]
   )
 }

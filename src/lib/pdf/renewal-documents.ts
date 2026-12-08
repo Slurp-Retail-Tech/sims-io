@@ -179,6 +179,23 @@ export async function renderRenewalDocument(document: RenewalDocument): Promise<
     writer.moveDown(10)
   }
 
+  // --- Remarks: how to pay by bank transfer ------------------------------------
+  // Beside the online block, not instead of it: online payment is live, and a
+  // merchant who still transfers needs the account to transfer to.
+  if (content.remarksLines.length > 0) {
+    writer.rule()
+    writer.moveDown(10)
+    sectionLabel(writer, "REMARKS")
+    for (const line of content.remarksLines) {
+      writer.paragraph(line, writer.left, {
+        size: SIZE.body,
+        color: COLORS.muted,
+        lineHeight: SIZE.body * 1.5,
+      })
+    }
+    writer.moveDown(10)
+  }
+
   // --- Terms & conditions -------------------------------------------------------
   writer.rule()
   writer.moveDown(10)
@@ -241,28 +258,30 @@ function totalRow(writer: PdfWriter, label: string, value: string): void {
 
 /**
  * The line items, laid out like the page's table: a light uppercase header,
- * then per outlet the description in bold with its outlet, period and any
- * adjustment beneath in grey, and quantity, unit price and amount on the
- * right. A row never splits across pages; the header repeats on a new page.
+ * then per outlet the description in bold with its outlet, address (grouped
+ * invoices only) and period beneath in grey, and quantity, unit price and
+ * amount on the right. A row never splits across pages; the header repeats on
+ * a new page.
  */
 function drawLineItems(writer: PdfWriter, lines: readonly DocumentLineRow[]): void {
-  const noWidth = 24
-  const qtyWidth = 30
+  const noWidth = 20
+  const qtyWidth = 26
   const moneyWidth = 82
-  const descX = writer.left + noWidth
-  const descWidth = writer.contentWidth - noWidth - qtyWidth - moneyWidth * 2 - 12
-  const qtyRight = descX + descWidth + 6 + qtyWidth
-  const priceRight = qtyRight + moneyWidth
   const amountRight = writer.right
+  const priceRight = amountRight - moneyWidth
+  const qtyRight = priceRight - moneyWidth
+  const descX = writer.left + noWidth
+  const descWidth = qtyRight - qtyWidth - descX - 4
 
   const header = () => {
     const top = writer.y
     sectionLabel(writer, "NO.", writer.left)
-    for (const [label, right, width] of [
+    const columns: Array<[string, number, number]> = [
       ["QTY", qtyRight, qtyWidth],
       ["U/PRICE", priceRight, moneyWidth],
       ["AMT", amountRight, moneyWidth],
-    ] as const) {
+    ]
+    for (const [label, right, width] of columns) {
       writer.y = top
       writer.line(label, right - width, { size: SIZE.label, color: COLORS.muted, width, align: "right", lineHeight: SIZE.label * 1.9 })
     }
@@ -277,7 +296,7 @@ function drawLineItems(writer: PdfWriter, lines: readonly DocumentLineRow[]): vo
   const subLineHeight = SIZE.small * 1.45
 
   for (const line of lines) {
-    const subLines = [line.outlet, line.duration, line.adjustmentNote].filter((text): text is string => Boolean(text))
+    const subLines = [line.outlet, line.address, line.duration].filter((text): text is string => Boolean(text))
     const descLines = wrapText(line.description, writer.fonts.bold, SIZE.body, descWidth).length
     const subCount = subLines.reduce(
       (count, text) => count + wrapText(text, writer.fonts.regular, SIZE.small, descWidth).length,

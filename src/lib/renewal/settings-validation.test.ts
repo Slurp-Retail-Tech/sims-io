@@ -79,3 +79,38 @@ test("every error names its field, so the form can point at it", () => {
     ["graceWindowDays", "maxSessionRetries"]
   )
 })
+
+test("the payment term, sales agent and bank remarks trim, and blank prints nothing", () => {
+  assert.deepEqual(
+    validateSettingsPatch({
+      paymentTerm: "  NET30 ",
+      defaultSalesAgent: " Aisyah Contoh ",
+    }),
+    { ok: true, patch: { paymentTerm: "NET30", defaultSalesAgent: "Aisyah Contoh" } }
+  )
+  assert.deepEqual(validateSettingsPatch({ paymentTerm: "   " }), {
+    ok: true,
+    patch: { paymentTerm: null },
+  })
+  assert.deepEqual(validateSettingsPatch({ bankTransferRemarks: "  " }), {
+    ok: true,
+    patch: { bankTransferRemarks: null },
+  })
+})
+
+test("bank remarks keep one printed line per line, at most eight", () => {
+  const lines = Array.from({ length: 8 }, (_, index) => `Line ${index + 1}`)
+  const result = validateSettingsPatch({ bankTransferRemarks: `\n${lines.join("\n")}\n\n` })
+  assert.deepEqual(result, { ok: true, patch: { bankTransferRemarks: lines.join("\n") } })
+
+  const tooMany = validateSettingsPatch({
+    bankTransferRemarks: [...lines, "Line 9"].join("\n"),
+  })
+  assert.equal(tooMany.ok, false)
+  assert.equal(!tooMany.ok && tooMany.errors[0].field, "bankTransferRemarks")
+})
+
+test("a payment term or sales agent past its column width is refused", () => {
+  assert.equal(validateSettingsPatch({ paymentTerm: "X".repeat(41) }).ok, false)
+  assert.equal(validateSettingsPatch({ defaultSalesAgent: "X".repeat(121) }).ok, false)
+})

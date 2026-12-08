@@ -44,6 +44,9 @@ type Settings = {
   sellerRegistrationNo: string | null
   sellerAddress: string | null
   sellerContact: string | null
+  paymentTerm: string | null
+  bankTransferRemarks: string | null
+  defaultSalesAgent: string | null
   updatedAt: string | null
 }
 
@@ -67,6 +70,9 @@ type Draft = {
   sellerRegistrationNo: string
   sellerAddress: string
   sellerContact: string
+  paymentTerm: string
+  bankTransferRemarks: string
+  defaultSalesAgent: string
 }
 
 function toDraft(settings: Settings): Draft {
@@ -90,6 +96,9 @@ function toDraft(settings: Settings): Draft {
     sellerRegistrationNo: settings.sellerRegistrationNo ?? "",
     sellerAddress: settings.sellerAddress ?? "",
     sellerContact: settings.sellerContact ?? "",
+    paymentTerm: settings.paymentTerm ?? "",
+    bankTransferRemarks: settings.bankTransferRemarks ?? "",
+    defaultSalesAgent: settings.defaultSalesAgent ?? "",
   }
 }
 
@@ -208,6 +217,9 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
         sellerRegistrationNo: draft.sellerRegistrationNo,
         sellerAddress: draft.sellerAddress,
         sellerContact: draft.sellerContact,
+        paymentTerm: draft.paymentTerm,
+        bankTransferRemarks: draft.bankTransferRemarks,
+        defaultSalesAgent: draft.defaultSalesAgent,
       })
       if (ok) {
         showToast("Settings saved.", "success")
@@ -489,6 +501,51 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
               </SellerField>
             </div>
           </div>
+          <div className="mt-5 grid gap-5 border-t pt-5 [grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))]">
+            <div className="flex flex-col gap-3.5">
+              <SellerField
+                label="Payment term"
+                hint="Printed in the document's details, e.g. NET30. Blank prints no row."
+                error={fieldErrors.paymentTerm}
+              >
+                <Input
+                  value={draft.paymentTerm}
+                  onChange={(event) => setDraft({ ...draft, paymentTerm: event.target.value })}
+                  placeholder="NET30"
+                  disabled={!canManage}
+                  maxLength={40}
+                />
+              </SellerField>
+              <SellerField
+                label="Sales agent"
+                hint="The account manager named on every document. A franchise can name its own on Billing Profiles. Blank prints no row."
+                error={fieldErrors.defaultSalesAgent}
+              >
+                <Input
+                  value={draft.defaultSalesAgent}
+                  onChange={(event) => setDraft({ ...draft, defaultSalesAgent: event.target.value })}
+                  placeholder="Aisyah Rahman"
+                  disabled={!canManage}
+                  maxLength={120}
+                />
+              </SellerField>
+            </div>
+            <SellerField
+              label="Bank transfer remarks"
+              hint="Bank, account number, account name, and where to send proof of payment. One line per printed line, up to 8. Blank hides the block; the online payment link is unaffected."
+              error={fieldErrors.bankTransferRemarks}
+            >
+              <Textarea
+                rows={6}
+                value={draft.bankTransferRemarks}
+                onChange={(event) => setDraft({ ...draft, bankTransferRemarks: event.target.value })}
+                placeholder={
+                  "Bank transfer: Sample Bank 0000 0000 0000, Slurp Retail Tech Sdn Bhd\nWrite your outlet name in the transfer reference.\nEmail the proof of payment to renewals@getslurp.com."
+                }
+                disabled={!canManage}
+              />
+            </SellerField>
+          </div>
           <div className="mt-4 flex flex-wrap items-center gap-2">
             {canManage ? (
               <Button size="sm" disabled={saving} onClick={() => void save()}>
@@ -501,6 +558,9 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
                 sellerRegistrationNo: draft.sellerRegistrationNo,
                 sellerAddress: draft.sellerAddress,
                 sellerContact: draft.sellerContact,
+                paymentTerm: draft.paymentTerm,
+                bankTransferRemarks: draft.bankTransferRemarks,
+                defaultSalesAgent: draft.defaultSalesAgent,
               }}
               fallback={sellerFallback}
               taxRatePercent={previewTaxRate(draft.taxRatePercent, settings.taxRatePercent)}
@@ -521,7 +581,15 @@ function previewTaxRate(typed: string, saved: number): number {
 
 /** Whether the form differs from what is saved in anything a document prints. */
 function documentDetailsChanged(draft: Draft, saved: Draft): boolean {
-  const fields = ["sellerName", "sellerRegistrationNo", "sellerAddress", "sellerContact"] as const
+  const fields = [
+    "sellerName",
+    "sellerRegistrationNo",
+    "sellerAddress",
+    "sellerContact",
+    "paymentTerm",
+    "bankTransferRemarks",
+    "defaultSalesAgent",
+  ] as const
   return (
     fields.some((field) => draft[field].trim() !== saved[field].trim()) ||
     previewTaxRate(draft.taxRatePercent, -1) !== Number(saved.taxRatePercent)

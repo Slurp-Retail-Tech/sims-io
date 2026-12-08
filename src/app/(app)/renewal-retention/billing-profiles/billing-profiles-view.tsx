@@ -26,6 +26,7 @@ type Row = {
   companyName: string | null
   outletCount: number
   defaultDocument: "proforma" | "quotation"
+  salesAgent: string | null
   profile: Profile | null
   candidates: Candidate[]
 }
@@ -262,6 +263,7 @@ export function BillingProfilesView({ canManage, initialSearch }: { canManage: b
                         <span className="text-muted-foreground text-xs">
                           FID {row.franchiseId} · {plural(row.outletCount, "outlet")}
                           {row.defaultDocument === "quotation" ? " · issued quotations" : ""}
+                          {row.salesAgent ? ` · agent ${row.salesAgent}` : ""}
                         </span>
                       </div>
                       <div className="flex min-w-0 flex-col">
@@ -319,9 +321,15 @@ export function BillingProfilesView({ canManage, initialSearch }: { canManage: b
           profile={editing.profile}
           candidates={editing.candidates}
           defaultDocument={editing.defaultDocument}
+          salesAgent={editing.salesAgent}
           onDefaultDocumentChanged={(value) =>
             setRows((current) =>
               current.map((row) => (row.franchiseId === editing.franchiseId ? { ...row, defaultDocument: value } : row))
+            )
+          }
+          onSalesAgentChanged={(value) =>
+            setRows((current) =>
+              current.map((row) => (row.franchiseId === editing.franchiseId ? { ...row, salesAgent: value } : row))
             )
           }
           onSaved={(message) => {

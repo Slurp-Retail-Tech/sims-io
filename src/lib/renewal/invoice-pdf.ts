@@ -22,10 +22,15 @@ import { renderRenewalDocument } from "../pdf/renewal-documents.ts"
 import type { RenewalDocument } from "../pdf/renewal-documents.ts"
 import { getObjectBuffer, uploadObject } from "../storage.ts"
 import { todayInAppZone } from "./app-date.ts"
+import { salesAgentForFranchise } from "./billing-profiles.ts"
 import { buildDocumentContent, documentLabel } from "./document-content.ts"
 import type { IssuedAs } from "./document-content.ts"
+import { buildDocumentMetaSnapshot } from "./document-meta.ts"
+import type { DocumentMetaSnapshot } from "./document-meta.ts"
+import type { RenewalSettings } from "./settings.ts"
 import {
   findTaxInvoiceForProforma,
+  franchiseNameFor,
   getInvoiceById,
   loadInvoiceItems,
   recordEvent,
@@ -62,18 +67,50 @@ export function buildRenewalLink(renewalToken: string): string {
   return `${base}/renew/${renewalToken}`
 }
 
-/**
- * The "from" block on every document, from Renewal Settings with the
+/** The "from" block on every document, from Renewal Settings with the
  * `RENEWAL_SELLER_*` environment variables as a fallback. See `seller.ts`.
  */
 export function sellerBlockFor(settings: SellerSettings): RenewalDocument["seller"] {
   return buildSellerBlock(settings, process.env)
 }
 
+/**
+ * The heading facts a document prints: the snapshot taken when it was issued
+ * where there is one, and the live values only for rows that predate the
+ * snapshot (or for the sample preview). This is what keeps a paid document's
+ * page from changing when a setting or a merchant's name changes.
+ */
+async function documentFactsFor(
+  invoice: InvoiceRecord,
+  settings: RenewalSettings,
+  db: Queryable
+): Promise<DocumentMetaSnapshot> {
+  if (invoice.documentMeta) {
+    return invoice.documentMeta
+  }
+  const [franchiseName, salesAgent] = await Promise.all([
+    franchiseNameFor(invoice.franchiseId, db),
+    salesAgentForFranchise(invoice.franchiseId, settings.defaultSalesAgent, db),
+  ])
+  return buildDocumentMetaSnapshot({
+    franchiseName,
+    paymentTerm: settings.paymentTerm,
+    salesAgent,
+    bankTransferRemarks: settings.bankTransferRemarks,
+  })
+}
+
 export type DocumentOptions = {
   payLink: string | null
   /** The letterhead; see `sellerBlockFor`. */
   seller: RenewalDocument["seller"]
+  /** The franchise's brand name for the heading; see `franchiseNameFor`. */
+  franchiseName?: string | null
+  /** The payment term and sales agent printed in the meta block. */
+  paymentTerm?: string | null
+  salesAgent?: string | null
+  /** Bank transfer details, one printed line per line; null hides the remarks. */
+  bankTransferRemarks?: string | null
   /** Force the document kind; defaults to the invoice's own type. */
   kind?: RenewalDocument["kind"]
   /** On a tax invoice: the proforma it settles. */
@@ -119,9 +156,13 @@ export function buildProformaDocument(
     paidVia: invoice.paidVia,
     paymentReference: options.paymentReference ?? null,
     companyName: invoice.companyName,
+    franchiseName: options.franchiseName ?? null,
     billTo: invoice.billTo,
     franchiseId: invoice.franchiseId,
     paymentEmail: invoice.paymentEmail,
+    paymentTerm: options.paymentTerm ?? null,
+    salesAgent: options.salesAgent ?? null,
+    bankTransferRemarks: options.bankTransferRemarks ?? null,
     isGrouped: invoice.isGrouped,
     outletCount: items.length,
     term: invoice.billingPlanSelected ?? items[0]?.billingPlan ?? "annually",
@@ -136,6 +177,7 @@ export function buildProformaDocument(
       catalogMinor: item.catalogAmountMinor,
       adjustmentMinor: item.adjustmentAmountMinor,
       amountMinor: item.effectiveAmountMinor,
+      shipToAddress: item.shipToAddress,
     })),
     totals: {
       subtotalMinor: invoice.subtotalMinor,
@@ -175,6 +217,9 @@ export async function renderSampleDocumentPdf(sample: SampleDocumentKind): Promi
   const settings = await loadRenewalSettings()
   const source = buildSampleDocumentSource(sample, {
     taxRatePercent: settings.taxRatePercent,
+    paymentTerm: settings.paymentTerm,
+    salesAgent: settings.defaultSalesAgent,
+    bankTransferRemarks: settings.bankTransferRemarks,
     today: todayInAppZone(),
   })
   const kind = source.kind
@@ -247,6 +292,9 @@ export async function ensureInvoicePdf(
   }
 
   const [items, settings] = await Promise.all([loadInvoiceItems(invoiceId, db), loadRenewalSettings(db)])
+  // The heading, payment term, sales agent and bank remarks as they were when
+  // this document was issued.
+  const facts = await documentFactsFor(invoice, settings, db)
   // A tax invoice cites the proforma it settles and the payment that settled it.
   const parent =
     invoice.documentType === "tax_invoice" && invoice.parentInvoiceId
@@ -255,6 +303,10 @@ export async function ensureInvoicePdf(
   const document = buildProformaDocument(invoice, items, {
     payLink: invoice.renewalToken ? buildRenewalLink(invoice.renewalToken) : null,
     seller: sellerBlockFor(settings),
+    franchiseName: facts.franchiseName,
+    paymentTerm: facts.paymentTerm,
+    salesAgent: facts.salesAgent,
+    bankTransferRemarks: facts.bankTransferRemarks,
     proformaNumber: parent?.invoiceNumber ?? null,
     parentIssuedAs: parent?.issuedAs ?? null,
     paymentReference: invoice.documentType === "tax_invoice" ? paymentReferenceOf(invoice) : null,
@@ -316,9 +368,14 @@ export async function ensureReceiptPdf(
     findTaxInvoiceForProforma(invoiceId, db),
     loadRenewalSettings(db),
   ])
+  const facts = await documentFactsFor(invoice, settings, db)
   const document = buildProformaDocument(invoice, items, {
     payLink: null,
     seller: sellerBlockFor(settings),
+    franchiseName: facts.franchiseName,
+    paymentTerm: facts.paymentTerm,
+    salesAgent: facts.salesAgent,
+    bankTransferRemarks: facts.bankTransferRemarks,
     kind: "receipt",
     taxInvoiceNumber: taxInvoice?.invoiceNumber ?? null,
     paymentReference: paymentReferenceOf(invoice),

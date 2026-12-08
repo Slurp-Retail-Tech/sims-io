@@ -1599,12 +1599,24 @@ function DocumentsCard({ invoice, taxInvoice, isPaid }: { invoice: Invoice; taxI
  */
 function BillToCard({ invoice }: { invoice: Invoice }) {
   const details = invoice.billTo
+  // The PIC is snapshotted beside the profile, so a document may carry one
+  // with no profile behind it: the profile is what the link edits.
+  const hasProfileDetails = Boolean(
+    details?.legalName ||
+      details?.registrationNo ||
+      details?.oldRegistrationNo ||
+      details?.tin ||
+      details?.sstNo ||
+      details?.street
+  )
   const lines = details
     ? [
         registrationLine(details),
         details.tin ? `TIN ${details.tin}` : null,
         details.sstNo ? `SST ${details.sstNo}` : null,
+        details.picName?.trim() ?? null,
         ...addressLines(details),
+        details.picPhone?.trim() ?? null,
       ].filter((line): line is string => Boolean(line))
     : []
   const open = !["paid", "cancelled", "superseded", "lapsed"].includes(invoice.status) && invoice.documentType === "proforma"
@@ -1620,7 +1632,7 @@ function BillToCard({ invoice }: { invoice: Invoice }) {
         <CardAction>
           <Button variant="ghost" size="sm" asChild>
             <Link href={`/renewal-retention/billing-profiles?q=${encodeURIComponent(invoice.franchiseId)}`}>
-              {details ? "Edit billing profile" : "Add billing profile"}
+              {hasProfileDetails ? "Edit billing profile" : "Add billing profile"}
             </Link>
           </Button>
         </CardAction>
@@ -1633,12 +1645,13 @@ function BillToCard({ invoice }: { invoice: Invoice }) {
               <span key={index}>{line}</span>
             ))}
           </div>
-        ) : (
+        ) : null}
+        {!hasProfileDetails ? (
           <p className="text-muted-foreground mt-1 text-xs">
             No billing profile yet, so only the company name prints. Import the Bukku contacts or add the SSM and TIN by
             hand.
           </p>
-        )}
+        ) : null}
         {details?.bukkuContactCode ? (
           <div className="text-muted-foreground mt-2 text-xs">
             Bukku contact <span className="font-mono">{details.bukkuContactCode}</span>
