@@ -5,14 +5,14 @@ import * as React from "react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
-import { ConfirmDialog } from "@/components/ui/confirm-dialog"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useToast } from "@/components/toast-provider"
 import type { BookImportCommitReport, BookImportReport, BookImportRunDetail, BookImportRunSummary } from "@/lib/renewal/book-import"
 import type { ImportAccess } from "@/lib/renewal/book-import-access"
-import type { ImportCounts, RowOutcome } from "@/lib/renewal/book-import-plan"
+import type { ApprovalItem, ImportCounts, RowOutcome } from "@/lib/renewal/book-import-plan"
 
 import { ColumnHeadings, Hint, KpiTile, PageHeader, Pill, PillTabs, money, plural, shortDateTime } from "../ui"
 import type { Tone } from "../ui"
@@ -46,9 +46,14 @@ const STATUS_PILL: Record<RowOutcome["status"], { label: string; tone: Tone }> =
   error: { label: "Error", tone: "red" },
 }
 
-const RUN_PILL: Record<BookImportRunSummary["status"], { label: string; tone: Tone; help?: string }> = {
+const RUN_PILL: Record<BookImportRunSummary["status"] | "partial", { label: string; tone: Tone; help?: string }> = {
   running: { label: "Running", tone: "blue" },
   completed: { label: "Completed", tone: "green" },
+  partial: {
+    label: "Completed with errors",
+    tone: "amber",
+    help: "Some franchises rolled back and saved nothing. Run the same book again to retry them.",
+  },
   failed: { label: "Failed", tone: "red" },
   interrupted: {
     label: "Interrupted",
@@ -120,10 +125,14 @@ export function ImportView({
     void loadRuns()
   }, [loadRuns])
 
-  async function send(path: string, extra: Record<string, string> = {}): Promise<{ report?: BookImportCommitReport; error?: string; ok: boolean }> {
+  async function send(
+    path: string,
+    optionsJson: string,
+    extra: Record<string, string> = {}
+  ): Promise<{ report?: BookImportCommitReport; error?: string; ok: boolean }> {
     const form = new FormData()
     form.append("file", file as File)
-    form.append("options", optionsKey)
+    form.append("options", optionsJson)
     for (const [key, value] of Object.entries(extra)) form.append(key, value)
     const response = await fetch(path, { method: "POST", body: form })
     const payload = (await response.json().catch(() => ({}))) as { report?: BookImportCommitReport; error?: string }
@@ -135,7 +144,7 @@ export function ImportView({
     setRunning("dry-run")
     setRequestError(null)
     try {
-      const result = await send("/api/renewals/import/dry-run")
+      const result = await send("/api/renewals/import/dry-run", optionsKey)
       if (!result.ok || !result.report) {
         setRequestError(result.error ?? "Unable to read the renewal book.")
         return
@@ -153,7 +162,13 @@ export function ImportView({
     setRunning("commit")
     setRequestError(null)
     try {
-      const result = await send("/api/renewals/import/commit", { sha256: shown.report.sha256 })
+      // Only the approvals listed in the confirmation are approved: their keys
+      // carry this dry run's file hash, scope, plan, term and price.
+      const commitOptions = JSON.stringify({
+        ...options,
+        approvedKeys: options.approvePrices ? shown.report.approvals.map((approval) => approval.key) : null,
+      })
+      const result = await send("/api/renewals/import/commit", commitOptions, { sha256: shown.report.sha256 })
       if (!result.ok || !result.report) {
         setRequestError(result.error ?? "Unable to commit the renewal book.")
         return
@@ -218,7 +233,7 @@ export function ImportView({
             <input
               ref={fileInput}
               type="file"
-              accept=".xlsx,.xls,.csv"
+              accept=".xlsx,.csv"
               className="hidden"
               onChange={(event) => {
                 setFile(event.target.files?.[0] ?? null)
@@ -324,7 +339,7 @@ export function ImportView({
                   columns={[{ label: "File" }, { label: "Committed" }, { label: "Changed" }, { label: "Status" }, { label: "" }]}
                 />
                 {runs.map((run) => {
-                  const pill = RUN_PILL[run.status]
+                  const pill = RUN_PILL[run.status === "completed" && (run.counts?.failedFranchises ?? 0) > 0 ? "partial" : run.status]
                   return (
                     <div key={run.id} className={`grid items-center gap-3 border-b px-2 py-2.5 text-sm ${RUN_GRID}`}>
                       <span className="truncate font-medium">{run.fileName}</span>
@@ -334,13 +349,17 @@ export function ImportView({
                         {run.approvePrices ? " · approved prices" : ""}
                       </span>
                       <span className="text-muted-foreground text-xs">
-                        {run.counts ? changedLine(run.counts) : (run.errorMessage ?? "—")}
+                        {run.counts
+                          ? changedLine(run.counts)
+                          : run.savedRows > 0
+                            ? `${plural(run.savedRows, "row")} saved before it stopped`
+                            : (run.errorMessage ?? "—")}
                       </span>
                       <Hint content={pill.help ?? (run.status === "failed" ? run.errorMessage : null)}>
                         <Pill tone={pill.tone}>{pill.label}</Pill>
                       </Hint>
                       <div className="flex justify-end">
-                        {run.counts ? (
+                        {run.counts || run.savedRows > 0 ? (
                           <Button variant="ghost" size="sm" disabled={openingRun !== null} onClick={() => void openRun(run.id)}>
                             {openingRun === run.id ? "Opening…" : "View rows"}
                           </Button>
@@ -355,23 +374,13 @@ export function ImportView({
         </CardContent>
       </Card>
 
-      <ConfirmDialog
+      <CommitDialog
         open={confirming}
         onOpenChange={(open) => {
           if (running !== "commit") setConfirming(open)
         }}
-        title="Commit the renewal book?"
-        description={
-          shown?.kind === "dry-run" ? (
-            <>
-              {plural(shown.report.counts.create + shown.report.counts.update, "row")} will be written across{" "}
-              {plural(shown.report.counts.franchises, "franchise")}, each franchise in its own transaction.{" "}
-              {shown.report.counts.error > 0 ? `${plural(shown.report.counts.error, "row")} have errors; what an error stops is not written. ` : ""}
-              {options.approvePrices ? "Imported prices are approved in your name." : ""}
-            </>
-          ) : null
-        }
-        confirmLabel="Commit"
+        report={shown?.kind === "dry-run" ? shown.report : null}
+        approvePrices={options.approvePrices}
         loading={running === "commit"}
         onConfirm={() => void commit()}
       />
@@ -383,7 +392,115 @@ const RUN_GRID = "grid-cols-[minmax(0,1.4fr)_minmax(0,1.2fr)_minmax(0,1.6fr)_aut
 const ROW_GRID = "grid-cols-[3.5rem_minmax(0,1.1fr)_6.5rem_minmax(0,2.4fr)]"
 
 function changedLine(counts: ImportCounts): string {
-  return `${counts.create} created · ${counts.update} updated · ${counts.unchanged} unchanged · ${counts.error} errors`
+  const failed = counts.failedFranchises > 0 ? ` · ${plural(counts.failedFranchises, "franchise")} rolled back` : ""
+  return `${counts.create} created · ${counts.update} updated · ${counts.unchanged} unchanged · ${counts.error} errors${failed}`
+}
+
+const TERM_LABEL: Record<ApprovalItem["term"], string> = { annually: "yearly", bi_annually: "every 6 months" }
+
+/**
+ * The commit confirmation. With "approve imported prices" on, it lists every
+ * agreed price the commit will approve, with the catalog price and the
+ * variance, so the approver sees each one; only these are approved.
+ */
+function CommitDialog({
+  open,
+  onOpenChange,
+  report,
+  approvePrices,
+  loading,
+  onConfirm,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  report: BookImportReport | null
+  approvePrices: boolean
+  loading: boolean
+  onConfirm: () => void
+}) {
+  const confirmedRef = React.useRef(false)
+  React.useEffect(() => {
+    confirmedRef.current = false
+  }, [open])
+  if (!report) return null
+  const { counts, approvals } = report
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className={approvePrices && approvals.length > 0 ? "max-w-2xl" : "max-w-md"}>
+        <DialogHeader>
+          <DialogTitle>Commit the renewal book?</DialogTitle>
+          <DialogDescription>
+            {plural(counts.create + counts.update, "row")} will be written across {plural(counts.franchises, "franchise")}, each
+            franchise in its own transaction.{" "}
+            {counts.error > 0 ? `${plural(counts.error, "row")} have errors; what an error stops is not written. ` : ""}
+            {counts.priceConflicts > 0 ? `${plural(counts.priceConflicts, "row")} keep the price set in SIMS. ` : ""}
+          </DialogDescription>
+        </DialogHeader>
+        {approvePrices ? (
+          approvals.length === 0 ? (
+            <p className="text-muted-foreground text-sm">No imported price needs approving.</p>
+          ) : (
+            <div className="flex flex-col gap-2">
+              <p className="text-sm">
+                These {plural(approvals.length, "agreed price")} will be approved in your name. Nothing else is approved.
+              </p>
+              <div className="max-h-72 overflow-auto rounded-md border">
+                <table className="w-full text-xs">
+                  <thead className="bg-muted/50 text-muted-foreground sticky top-0">
+                    <tr className="text-left">
+                      <th className="px-2 py-1.5 font-medium">Outlet</th>
+                      <th className="px-2 py-1.5 font-medium">Plan</th>
+                      <th className="px-2 py-1.5 text-right font-medium">Catalog</th>
+                      <th className="px-2 py-1.5 text-right font-medium">Agreed</th>
+                      <th className="px-2 py-1.5 text-right font-medium">Variance</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {approvals.map((approval) => (
+                      <tr key={approval.key} className="border-t">
+                        <td className="px-2 py-1.5">
+                          <span className="font-medium">{approval.franchiseId}</span>{" "}
+                          <span className="text-muted-foreground">
+                            {approval.outletId === null ? "whole franchise" : (approval.outletName ?? approval.outletId)}
+                          </span>
+                        </td>
+                        <td className="px-2 py-1.5">
+                          {approval.planName}, {TERM_LABEL[approval.term]}
+                        </td>
+                        <td className="px-2 py-1.5 text-right tabular-nums">{money(approval.catalogMinor)}</td>
+                        <td className="px-2 py-1.5 text-right tabular-nums">{money(approval.agreedMinor)}</td>
+                        <td className="px-2 py-1.5 text-right tabular-nums">
+                          {approval.variancePercent > 0 ? "+" : ""}
+                          {approval.variancePercent}%
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )
+        ) : null}
+        <DialogFooter>
+          <Button type="button" variant="outline" disabled={loading} onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            disabled={loading}
+            onClick={() => {
+              if (confirmedRef.current || loading) return
+              confirmedRef.current = true
+              onConfirm()
+            }}
+          >
+            {loading ? "Working..." : "Commit"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
 }
 
 function PlanSelect({
@@ -493,6 +610,8 @@ function ReportCard({ shown, stale, action }: { shown: Shown; stale: boolean; ac
             `${plural(counts.picsSet, "PIC")} and ${plural(counts.ccsSet, "CC")} set`,
             `${plural(counts.profilesWritten, "billing profile")} written`,
             `${plural(counts.subscriptionsUpdated, "outlet")} updated`,
+            counts.priceConflicts > 0 ? `${plural(counts.priceConflicts, "row")} kept the SIMS price` : null,
+            counts.failedFranchises > 0 ? `${plural(counts.failedFranchises, "franchise")} rolled back` : null,
           ]
             .filter(Boolean)
             .join(" · ")}

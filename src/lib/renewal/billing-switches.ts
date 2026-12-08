@@ -132,7 +132,9 @@ export async function loadFranchiseSwitches(
         id: String(row.id),
         outletId: (row.outlet_id as string | null) ?? null,
         eventType: String(row.event_type),
-        summary: describeSwitchEvent(String(row.event_type), payload.to ?? {}, payload.from ?? {}),
+        summary:
+          describeSwitchEvent(String(row.event_type), payload.to ?? {}, payload.from ?? {}) +
+          (payload.source === "renewal_book_import" ? " (renewal book import)" : ""),
         actorName: (row.actor_name as string | null) ?? null,
         createdAt: String(row.created_at),
       }
@@ -237,21 +239,28 @@ export async function updateOutletSwitches(
   })
 }
 
-async function recordSwitchEvent(
+/**
+ * Record one switch change. `source` names a bulk writer (the renewal book
+ * import) beside the person who ran it; a change made on the switches page
+ * has none.
+ */
+export async function recordSwitchEvent(
   connection: PoolConnection,
   franchiseId: string,
   outletId: string | null,
   event: SwitchEvent,
-  userId: string | null
+  userId: string | null,
+  source?: string
 ): Promise<void> {
+  const payload = source ? { from: event.from, to: event.to, source } : { from: event.from, to: event.to }
   await connection.query<ResultSetHeader>(
     `INSERT INTO renewal_subscription_events (franchise_id, outlet_id, event_type, actor_user_id, payload_json)
      VALUES (?, ?, ?, ?, ?)`,
-    [franchiseId, outletId, event.eventType, userId, JSON.stringify({ from: event.from, to: event.to })]
+    [franchiseId, outletId, event.eventType, userId, JSON.stringify(payload)]
   )
 }
 
-function parsePayload(value: unknown): { from?: Record<string, unknown>; to?: Record<string, unknown> } {
+function parsePayload(value: unknown): { from?: Record<string, unknown>; to?: Record<string, unknown>; source?: string } {
   let raw = value
   if (typeof raw === "string") {
     try {
@@ -260,5 +269,5 @@ function parsePayload(value: unknown): { from?: Record<string, unknown>; to?: Re
       return {}
     }
   }
-  return raw && typeof raw === "object" ? (raw as { from?: Record<string, unknown>; to?: Record<string, unknown> }) : {}
+  return raw && typeof raw === "object" ? (raw as { from?: Record<string, unknown>; to?: Record<string, unknown>; source?: string }) : {}
 }

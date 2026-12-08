@@ -44,6 +44,11 @@ async function handlePost(request: NextRequest): Promise<Response> {
   if (!upload.sha256) {
     return errorResponse("Run the dry run first, then commit.", 400)
   }
+  // Approval is bound to the list the dry run showed for this file; without
+  // that list nothing is approved, so refuse rather than commit pending.
+  if (upload.options.approvePrices && upload.options.approvedKeys === null) {
+    return errorResponse("Run the dry run again so the approvals can be reviewed, then commit.", 400)
+  }
 
   try {
     const report = await commitBookImport({

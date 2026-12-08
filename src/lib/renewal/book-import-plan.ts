@@ -13,16 +13,23 @@
  * run and the commit is planned against the edit, not against stale data.
  *
  * The rules for each area are in the functions below. In short:
- * - Outlet flags follow Branch and Status. Holds the import did not set are
- *   never lifted. Expiry is reported against `valid_until`, never written.
- * - Prices become plan assignments: franchise scope when every billable
- *   outlet of the franchise in the book agrees on plan, term and price,
+ * - The import never undoes a decision someone made in SIMS. It switches
+ *   outlets off and puts them on hold from the book's Status, but never
+ *   switches one on, lifts a hold or moves one back to Slurp billing; a book
+ *   that disagrees is reported. Expiry is reported against `valid_until`,
+ *   never written.
+ * - Prices become plan assignments. A price set in SIMS by staff is kept and
+ *   reported when the book differs; only an assignment an earlier import made
+ *   is superseded. Franchise scope when every billable outlet of the
+ *   franchise, in SIMS and in the book, agrees on plan, term and price;
  *   outlet scope otherwise. The book's price is an override when it differs
  *   from the catalog.
  * - PIC 1 becomes the renewal PIC and PIC 2 and 3 CCs, on the same scope rule.
- *   Contacts are reused by email. A PIC slot held by someone else is kept.
- * - The billing profile is written only when the franchise's rows agree, and
- *   never over a profile entered by hand or linked to Bukku.
+ *   Contacts are reused by email. A PIC someone already holds is kept, for the
+ *   outlet or for the whole franchise.
+ * - The billing profile is created when there is none and kept current when
+ *   the book wrote it. A profile a person entered, confirmed or linked to
+ *   Bukku only has its empty fields filled; differences are reported.
  *
  * Pure: no database, no next/server. Unit-tested.
  */
@@ -65,6 +72,8 @@ export type SubscriptionSnapshot = {
   billingHold: boolean
   holdReason: string | null
   isActive: boolean
+  /** Who set `is_active` (migration 046): the POS sync, a person, or nobody yet. */
+  activitySetBy: "pos" | "staff" | null
   shipToAddress: string | null
 }
 
@@ -79,6 +88,10 @@ export type AssignmentSnapshot = {
   overrideBiAnnuallyMinor: number | null
   approvalStatus: ApprovalStatus
   overrideReason: string | null
+  /** The plan's name and catalog prices, for reporting a price the import keeps. */
+  planName: string
+  catalogAnnuallyMinor: number | null
+  catalogBiAnnuallyMinor: number | null
 }
 
 export type ContactSnapshot = {
@@ -122,6 +135,8 @@ export type BookImportState = {
   profiles: ProfileSnapshot[]
   /** `merchants.fid` → `merchants.external_id`, for a book FID that is not itself the key. */
   franchiseAliases: Map<string, string>
+  /** A `merchants.fid` shared by several merchants, with their keys. Never resolved. */
+  ambiguousFids: Map<string, string[]>
 }
 
 export type BookImportOptions = {
@@ -131,6 +146,14 @@ export type BookImportOptions = {
   defaultPlanId: string | null
   /** Approve agreed prices beyond the threshold on commit. Checked against the approve key by the caller. */
   approvePrices: boolean
+  /**
+   * The approvals the person reviewed in the dry run (`ApprovalItem.key`).
+   * Null in a dry run: every eligible price is listed. On commit only these
+   * are approved; anything else is left waiting for approval.
+   */
+  approvedKeys: ReadonlySet<string> | null
+  /** The book's SHA-256. Approval keys carry it, so an approval reviewed for one file never applies to another. */
+  fileSha256: string
   thresholdPercent: number
   /** `YYYY-MM-DD` in Kuala Lumpur, written into the override reason. */
   importDate: string
@@ -143,13 +166,14 @@ export type BookImportOptions = {
 /** Ids starting with `new:` name a row this plan creates; the executor maps them to real ids. */
 export const NEW_ID_PREFIX = "new:"
 
+/** What the import may change on an outlet: only ever out of billing, plus the ship-to address. */
 export type SubscriptionFlagChanges = {
-  billedBy?: "slurp" | "reseller"
-  resellerName?: string | null
-  isActive?: boolean
-  billingHold?: boolean
-  holdReason?: string | null
-  shipToAddress?: string | null
+  billedBy?: "reseller"
+  resellerName?: string
+  isActive?: false
+  billingHold?: true
+  holdReason?: string
+  shipToAddress?: string
 }
 
 export type ChannelSetting = { channel: Channel; isEnabled: boolean }
@@ -176,7 +200,12 @@ export type ImportOp =
   | { kind: "set_contact_channels"; contactId: string; channels: ChannelSetting[] }
   | { kind: "add_mapping"; mappingId: string; contactId: string; outletId: string | null }
   | { kind: "designate"; mappingId: string; isRenewalPic: boolean; isRenewalCc: boolean }
-  | { kind: "write_profile"; profile: ProfileFields }
+  | {
+      kind: "write_profile"
+      /** create: no profile yet. update: the book's own profile. fill: only the profile's empty fields. */
+      mode: "create" | "update" | "fill"
+      fields: Partial<ProfileFields>
+    }
 
 export type PlannedOp = ImportOp & {
   /** Sheet rows this operation serves. */
@@ -219,6 +248,27 @@ export type ImportCounts = {
   profilesWritten: number
   subscriptionsUpdated: number
   expiryMismatches: number
+  /** Rows whose price set in SIMS was kept over a different one in the book. */
+  priceConflicts: number
+  /** Franchises whose commit rolled back. Zero in a dry run. */
+  failedFranchises: number
+}
+
+/** An agreed price the commit approves, as the confirmation lists it. */
+export type ApprovalItem = {
+  /** Binds the approval to this file, scope, plan, term and price. */
+  key: string
+  franchiseId: string
+  /** Null for the whole franchise. */
+  outletId: string | null
+  outletName: string | null
+  planName: string
+  term: BillingTerm
+  catalogMinor: number
+  agreedMinor: number
+  /** (agreed - catalog) / catalog, in percent, one decimal. */
+  variancePercent: number
+  rows: number[]
 }
 
 /** A book row matched to its outlet, ready to plan. */
@@ -238,6 +288,9 @@ export type FranchisePlan = {
   warnings: Map<number, string[]>
   errors: Map<number, string[]>
   expiryMismatches: Set<number>
+  /** Rows whose SIMS price was kept over the book's. */
+  priceConflicts: Set<number>
+  approvals: ApprovalItem[]
 }
 
 export type BookImportPlan = {
@@ -247,6 +300,7 @@ export type BookImportPlan = {
   franchises: FranchisePlan[]
   rows: RowOutcome[]
   counts: ImportCounts
+  approvals: ApprovalItem[]
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +315,7 @@ function slotKey(franchiseId: string, outletId: string | null): string {
 export class WorkingState {
   readonly plans: Map<string, PlanSnapshot>
   readonly aliases: Map<string, string>
+  readonly ambiguousFids: Map<string, string[]>
   private readonly subscriptions = new Map<string, SubscriptionSnapshot>()
   private readonly subscriptionsByFranchise = new Map<string, SubscriptionSnapshot[]>()
   private readonly assignments: AssignmentSnapshot[]
@@ -272,6 +327,7 @@ export class WorkingState {
   constructor(state: BookImportState) {
     this.plans = new Map(state.plans.map((plan) => [plan.id, plan]))
     this.aliases = state.franchiseAliases
+    this.ambiguousFids = state.ambiguousFids
     for (const subscription of state.subscriptions) {
       this.subscriptions.set(slotKey(subscription.franchiseId, subscription.outletId), { ...subscription })
       const list = this.subscriptionsByFranchise.get(subscription.franchiseId) ?? []
@@ -427,12 +483,19 @@ export function validateImportOptions(
   return errors
 }
 
-export type ImportOptionsInput = Pick<BookImportOptions, "planByTier" | "defaultPlanId" | "approvePrices">
+export type ImportOptionsInput = Pick<BookImportOptions, "planByTier" | "defaultPlanId" | "approvePrices"> & {
+  /** The approval keys listed in the reviewed dry run. Sent on commit; null in a dry run. */
+  approvedKeys: string[] | null
+}
+
+/** More approvals than outlets in a book is not a list anyone reviewed. */
+const MAX_APPROVED_KEYS = 5000
 
 /**
  * Read the import form's options from the request: the plan per tier, the
- * default plan and whether to approve imported prices. Ids are strings of
- * digits; anything else is refused rather than ignored.
+ * default plan, whether to approve imported prices and, on commit, which
+ * approvals the person reviewed. Ids are strings of digits; anything else is
+ * refused rather than ignored.
  */
 export function parseImportOptionsInput(value: unknown): { ok: true; value: ImportOptionsInput } | { ok: false; message: string } {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -463,7 +526,20 @@ export function parseImportOptionsInput(value: unknown): { ok: true; value: Impo
     }
     if (planId) planByTier[tier as LicensePlan] = planId
   }
-  return { ok: true, value: { planByTier, defaultPlanId, approvePrices: record.approvePrices === true } }
+
+  let approvedKeys: string[] | null = null
+  if (record.approvedKeys !== undefined && record.approvedKeys !== null) {
+    const keys = record.approvedKeys
+    if (
+      !Array.isArray(keys) ||
+      keys.length > MAX_APPROVED_KEYS ||
+      !keys.every((key) => typeof key === "string" && key.length > 0 && key.length <= 400)
+    ) {
+      return { ok: false, message: "The list of approved prices is not readable." }
+    }
+    approvedKeys = keys as string[]
+  }
+  return { ok: true, value: { planByTier, defaultPlanId, approvePrices: record.approvePrices === true, approvedKeys } }
 }
 
 /**
@@ -477,6 +553,37 @@ export function defaultPlanByTier(plans: readonly PlanSnapshot[]): Partial<Recor
     if (matching.length === 1) result[tier] = matching[0].id
   }
   return result
+}
+
+// ---------------------------------------------------------------------------
+// Franchise aliases
+// ---------------------------------------------------------------------------
+
+/**
+ * Map each merchant fid to the franchise key (`external_id`) it stands for,
+ * from the merchants rows the book FIDs match. `merchants.fid` is not unique:
+ * a fid shared by several merchants is ambiguous and maps to none of them, so
+ * a row using it is reported, never assigned to whichever merchant came last.
+ */
+export function buildFranchiseAliases(merchants: ReadonlyArray<{ externalId: string | null; fid: string | null }>): {
+  aliases: Map<string, string>
+  ambiguous: Map<string, string[]>
+} {
+  const byFid = new Map<string, Set<string>>()
+  for (const merchant of merchants) {
+    if (!merchant.externalId || !merchant.fid || merchant.fid === merchant.externalId) continue
+    const keys = byFid.get(merchant.fid) ?? new Set<string>()
+    keys.add(merchant.externalId)
+    byFid.set(merchant.fid, keys)
+  }
+  const aliases = new Map<string, string>()
+  const ambiguous = new Map<string, string[]>()
+  for (const [fid, keys] of byFid) {
+    const list = [...keys].sort(compareIds)
+    if (list.length === 1) aliases.set(fid, list[0])
+    else ambiguous.set(fid, list)
+  }
+  return { aliases, ambiguous }
 }
 
 // ---------------------------------------------------------------------------
@@ -528,6 +635,11 @@ export function resolveBookRows(
     } else if (twins.length > 1) {
       const others = twins.filter((twin) => twin !== row).map((twin) => twin.rowNumber)
       reject(row, `FID:OID ${row.fid}:${row.oid} is also on row ${others.join(", ")}; every copy is skipped.`)
+    } else if (!franchiseKey && work.ambiguousFids.has(row.fid)) {
+      reject(
+        row,
+        `FID ${row.fid} is the fid of more than one merchant in SIMS (${(work.ambiguousFids.get(row.fid) ?? []).join(", ")}), so the row was skipped. Use the merchant's own FID.`
+      )
     } else if (!franchiseKey) {
       reject(row, `No franchise with FID ${row.fid} is in SIMS. Run the subscription sync, or check the FID.`)
     } else if (!work.subscription(franchiseKey, row.oid)) {
@@ -573,8 +685,12 @@ export function formatMinor(minor: number): string {
   return `RM ${minor < 0 ? "-" : ""}${whole}.${String(Math.abs(minor) % 100).padStart(2, "0")}`
 }
 
-function isBillable(row: ResolvedRow): boolean {
-  return row.flags.billedBy === "slurp" && row.flags.isActive !== false
+/** Rows whose outlet SIMS bills, after this import's flag changes: active and billed by Slurp. */
+function billableRows(franchiseKey: string, rows: readonly ResolvedRow[], work: WorkingState): ResolvedRow[] {
+  return rows.filter((row) => {
+    const subscription = work.subscription(franchiseKey, row.oid)
+    return Boolean(subscription && subscription.isActive && subscription.billedBy === "slurp")
+  })
 }
 
 type Collector = {
@@ -582,6 +698,8 @@ type Collector = {
   warnings: Map<number, string[]>
   errors: Map<number, string[]>
   expiryMismatches: Set<number>
+  priceConflicts: Set<number>
+  approvals: ApprovalItem[]
 }
 
 function warn(collector: Collector, rows: readonly number[], message: string): void {
@@ -602,6 +720,8 @@ export function planFranchise(group: FranchiseGroup, work: WorkingState, options
     warnings: new Map(),
     errors: new Map(),
     expiryMismatches: new Set(),
+    priceConflicts: new Set(),
+    approvals: [],
   }
 
   const rows: ResolvedRow[] = []
@@ -619,15 +739,24 @@ export function planFranchise(group: FranchiseGroup, work: WorkingState, options
   }
 
   planSubscriptions(group.franchiseKey, rows, work, collector)
-  planPricing(group.franchiseKey, rows, blocked, work, options, collector)
-  planContacts(group.franchiseKey, rows, blocked, work, collector)
-  planProfile(group.franchiseKey, rows, work, collector)
+  const billable = billableRows(group.franchiseKey, rows, work)
+  planPricing(group.franchiseKey, billable, blocked, work, options, collector)
+  planContacts(group.franchiseKey, billable, blocked, work, collector)
+  planProfile(group.franchiseKey, billable, work, collector)
 
   return { franchiseKey: group.franchiseKey, ...collector }
 }
 
 // --- Outlet flags, ship-to and expiry ---------------------------------------
 
+/**
+ * Outlet flags from Branch and Status, one way only: the import takes an
+ * outlet out of billing (off, on hold, billed by a reseller) and reports
+ * every row where SIMS has it out and the book does not. Switching off
+ * records `activity_set_by = 'staff'` (see `book-import-apply.ts`), so the
+ * POS sync leaves it off. An outlet a person pinned on in SIMS is not
+ * switched off; that is reported too.
+ */
 function planSubscriptions(
   franchiseKey: string,
   rows: readonly ResolvedRow[],
@@ -637,15 +766,16 @@ function planSubscriptions(
   for (const row of rows) {
     const subscription = work.subscription(franchiseKey, row.oid)
     if (!subscription) continue
+    const rowNumbers = [row.rowNumber]
 
     if (row.expiryDate) {
       if (!subscription.validUntilDate) {
-        warn(collector, [row.rowNumber], `SIMS has no expiry date for this outlet; the book says ${row.expiryDate}. Fix it in POS.`)
+        warn(collector, rowNumbers, `SIMS has no expiry date for this outlet; the book says ${row.expiryDate}. Fix it in POS.`)
         collector.expiryMismatches.add(row.rowNumber)
       } else if (subscription.validUntilDate !== row.expiryDate) {
         warn(
           collector,
-          [row.rowNumber],
+          rowNumbers,
           `Expiry differs: the book says ${row.expiryDate}, SIMS (from POS) says ${subscription.validUntilDate}. Fix it in POS if the book is right.`
         )
         collector.expiryMismatches.add(row.rowNumber)
@@ -656,38 +786,56 @@ function planSubscriptions(
     const described: string[] = []
     const { flags } = row
 
-    if (subscription.billedBy !== flags.billedBy || (subscription.resellerName ?? null) !== flags.resellerName) {
-      changes.billedBy = flags.billedBy
-      changes.resellerName = flags.resellerName
-      described.push(flags.billedBy === "reseller" ? `billed by reseller (${flags.resellerName})` : "billed by Slurp")
-    }
-    if (flags.isActive !== null && subscription.isActive !== flags.isActive) {
-      changes.isActive = flags.isActive
-      described.push(flags.isActive ? "active again" : "inactive")
+    // Billed by: to a reseller only. Back to Slurp, or another reseller name, is a person's call.
+    if (flags.reseller) {
+      if (subscription.billedBy === "slurp") {
+        changes.billedBy = "reseller"
+        changes.resellerName = flags.reseller
+        described.push(`billed by reseller (${flags.reseller})`)
+      } else if ((subscription.resellerName ?? "") !== flags.reseller) {
+        warn(
+          collector,
+          rowNumbers,
+          `SIMS has this outlet billed by reseller ${subscription.resellerName ?? "(no name)"}; the book says ${flags.reseller}. SIMS was kept; change it by hand if the book is right.`
+        )
+      }
+    } else if (subscription.billedBy === "reseller") {
+      warn(
+        collector,
+        rowNumbers,
+        `SIMS has this outlet billed by reseller ${subscription.resellerName ?? "(no name)"}; the book's Branch names no reseller. SIMS was kept; switch it to Slurp by hand if the book is right.`
+      )
     }
 
-    const importHold = subscription.billingHold && (subscription.holdReason ?? "").startsWith(BOOK_HOLD_PREFIX)
+    // Active: off only.
+    if (flags.activity.kind === "off") {
+      if (subscription.isActive && subscription.activitySetBy === "staff") {
+        warn(
+          collector,
+          rowNumbers,
+          `The book says ${flags.activity.reason}, but staff set this outlet on in SIMS, so it was kept on. Switch it off by hand if the book is right.`
+        )
+      } else if (subscription.isActive) {
+        changes.isActive = false
+        described.push(`switched off for renewals (${flags.activity.reason})`)
+      }
+    } else if (flags.saysActive && !subscription.isActive) {
+      warn(collector, rowNumbers, "Off in SIMS, active in the book: switch it on by hand if that is right.")
+    }
+
+    // Hold: on only.
     if (flags.hold.kind === "set") {
       if (!subscription.billingHold) {
         changes.billingHold = true
         changes.holdReason = flags.hold.reason
-        described.push(`on hold (${flags.hold.reason.slice(BOOK_HOLD_PREFIX.length)})`)
-      } else if (importHold && subscription.holdReason !== flags.hold.reason) {
-        changes.holdReason = flags.hold.reason
-        described.push(`hold reason ${flags.hold.reason.slice(BOOK_HOLD_PREFIX.length)}`)
+        described.push(`on billing hold (${flags.hold.reason.slice(BOOK_HOLD_PREFIX.length)})`)
       }
-    } else if (flags.hold.kind === "clear" && subscription.billingHold) {
-      if (importHold) {
-        changes.billingHold = false
-        changes.holdReason = null
-        described.push("hold lifted")
-      } else {
-        warn(
-          collector,
-          [row.rowNumber],
-          `The outlet is on hold in SIMS (${subscription.holdReason ?? "no reason given"}); the book says active, but a hold set by staff is kept.`
-        )
-      }
+    } else if (flags.saysActive && subscription.billingHold) {
+      warn(
+        collector,
+        rowNumbers,
+        `On billing hold in SIMS (${subscription.holdReason ?? "no reason given"}), active in the book: lift the hold by hand if that is right.`
+      )
     }
 
     if (row.shipToAddress && row.shipToAddress !== subscription.shipToAddress) {
@@ -701,11 +849,12 @@ function planSubscriptions(
         subscriptionId: subscription.id,
         outletId: row.oid,
         changes,
-        rows: [row.rowNumber],
+        rows: rowNumbers,
         effect: "update",
         summary: `Outlet: ${described.join(", ")}.`,
       })
       Object.assign(subscription, changes)
+      if (changes.isActive === false) subscription.activitySetBy = "staff"
     }
   }
 }
@@ -734,6 +883,28 @@ function matchesPrice(assignment: AssignmentSnapshot, price: DesiredPrice): bool
     (assignment.overrideAnnuallyMinor ?? null) === price.overrideAnnuallyMinor &&
     (assignment.overrideBiAnnuallyMinor ?? null) === price.overrideBiAnnuallyMinor
   )
+}
+
+/** An assignment an earlier run of this import made: its reason carries the import's prefix. */
+export function isImportedAssignment(assignment: AssignmentSnapshot): boolean {
+  return (assignment.overrideReason ?? "").startsWith(IMPORT_REASON_PREFIX)
+}
+
+/** What an assignment charges for its own term, for a report line. */
+function assignmentPriceMinor(assignment: AssignmentSnapshot): number | null {
+  return assignment.term === "annually"
+    ? (assignment.overrideAnnuallyMinor ?? assignment.catalogAnnuallyMinor)
+    : (assignment.overrideBiAnnuallyMinor ?? assignment.catalogBiAnnuallyMinor)
+}
+
+function describeAssignment(assignment: AssignmentSnapshot): string {
+  const price = assignmentPriceMinor(assignment)
+  return `${assignment.planName}, ${TERM_LABEL[assignment.term]}, ${price === null ? "no price" : formatMinor(price)}`
+}
+
+/** The assignment that prices an outlet today: its own, else the franchise's. */
+function effectiveAssignment(work: WorkingState, franchiseKey: string, outletId: string): AssignmentSnapshot | null {
+  return work.assignmentAt(franchiseKey, "outlet", outletId) ?? work.assignmentAt(franchiseKey, "franchise", null)
 }
 
 /** The plan, term and agreed price the book asks for, or null with the reason as a warning. */
@@ -796,35 +967,83 @@ function describePrice(price: DesiredPrice, scopeLabel: string): string {
   return `${price.planName} for ${scopeLabel}, ${TERM_LABEL[price.term]}, ${agreed}`
 }
 
-/**
- * Plan the assignment, or keep the one that already says the same thing.
- * A matching assignment still waiting for approval is approved when the
- * person committing asked for it and the import created it.
- */
-function planAssignment(
+/** The key that binds an approval to this file, scope, plan, term and price. */
+export function approvalKey(
+  fileSha256: string,
   franchiseKey: string,
-  scope: AssignmentScope,
+  outletId: string | null,
+  price: { planId: string; term: BillingTerm; priceMinor: number }
+): string {
+  return [fileSha256, franchiseKey, outletId ?? "*", price.planId, price.term, price.priceMinor].join("|")
+}
+
+/**
+ * Whether the commit approves this price, recording it in the approval list
+ * when it does. Approval needs the box ticked and, on commit, the price in
+ * the list the person reviewed in the dry run.
+ */
+function approves(
+  franchiseKey: string,
   outletId: string | null,
   price: DesiredPrice,
   rowNumbers: number[],
   work: WorkingState,
   options: BookImportOptions,
   collector: Collector
+): boolean {
+  if (!options.approvePrices) return false
+  const key = approvalKey(options.fileSha256, franchiseKey, outletId, price)
+  if (options.approvedKeys !== null && !options.approvedKeys.has(key)) {
+    warn(collector, rowNumbers, `The agreed price ${formatMinor(price.priceMinor)} was not in the approvals you reviewed, so it waits for approval.`)
+    return false
+  }
+  collector.approvals.push({
+    key,
+    franchiseId: franchiseKey,
+    outletId,
+    outletName: outletId === null ? null : (work.subscription(franchiseKey, outletId)?.outletName ?? null),
+    planName: price.planName,
+    term: price.term,
+    catalogMinor: price.catalogMinor,
+    agreedMinor: price.priceMinor,
+    variancePercent: Math.round(((price.priceMinor - price.catalogMinor) / price.catalogMinor) * 1000) / 10,
+    rows: rowNumbers,
+  })
+  return true
+}
+
+/**
+ * Plan the assignment at a scope, given what prices the outlet or franchise
+ * today (`current`, already known to be absent, matching, or made by an
+ * earlier import). A matching assignment still waiting for approval is
+ * approved when the person committing asked for it and the import made it.
+ */
+function planAssignment(
+  franchiseKey: string,
+  scope: AssignmentScope,
+  outletId: string | null,
+  price: DesiredPrice,
+  current: AssignmentSnapshot | null,
+  rowNumbers: number[],
+  work: WorkingState,
+  options: BookImportOptions,
+  collector: Collector
 ): void {
   const scopeLabel = scope === "franchise" ? "the whole franchise" : "this outlet"
-  const current = work.assignmentAt(franchiseKey, scope, outletId)
+  const targetOutlet = scope === "franchise" ? null : outletId
 
   if (current && matchesPrice(current, price)) {
     if (current.approvalStatus === "rejected") {
       warn(collector, rowNumbers, "This agreed price was rejected before, so it was not submitted again.")
     } else if (current.approvalStatus === "pending") {
-      if (options.approvePrices && (current.overrideReason ?? "").startsWith(IMPORT_REASON_PREFIX)) {
+      const currentOutlet = current.scope === "franchise" ? null : current.outletId
+      if (isImportedAssignment(current) && approves(franchiseKey, currentOutlet, price, rowNumbers, work, options, collector)) {
         collector.ops.push({
           kind: "approve_assignment",
           assignmentId: current.id,
           rows: rowNumbers,
           effect: "update",
-          summary: `Approve the agreed price ${formatMinor(price.priceMinor)} for ${scopeLabel}.`,
+          summary: `Approve the agreed price ${formatMinor(price.priceMinor)} for ${current.scope === "franchise" ? "the whole franchise" : "this outlet"}.`,
         })
         work.setApproved(current.id)
       } else {
@@ -834,95 +1053,130 @@ function planAssignment(
     return
   }
 
-  const approve = price.needsApproval && options.approvePrices
+  const approve = price.needsApproval && approves(franchiseKey, targetOutlet, price, rowNumbers, work, options, collector)
   const suffix = price.needsApproval ? (approve ? " Approved on commit." : " Needs approval before it can be invoiced.") : ""
-  const hasOverride = price.overrideAnnuallyMinor !== null || price.overrideBiAnnuallyMinor !== null
+  const replaced = current ? ` Replaces the earlier imported ${describeAssignment(current)}.` : ""
   const op: PlannedOp = {
     kind: "create_assignment",
     scope,
-    outletId: scope === "franchise" ? null : outletId,
+    outletId: targetOutlet,
     planId: price.planId,
     term: price.term,
     overrideAnnuallyMinor: price.overrideAnnuallyMinor,
     overrideBiAnnuallyMinor: price.overrideBiAnnuallyMinor,
-    overrideReason: hasOverride ? `${IMPORT_REASON_PREFIX} ${options.importDate}` : null,
+    // Every assignment the import makes carries the reason, catalog price
+    // included: it is how a later import tells its own from a person's.
+    overrideReason: `${IMPORT_REASON_PREFIX} ${options.importDate}`,
     needsApproval: price.needsApproval,
     approve,
     rows: rowNumbers,
     effect: current ? "update" : "create",
-    summary: `${current ? "Replace the plan with" : "Assign"} ${describePrice(price, scopeLabel)}.${suffix}`,
+    summary: `Assign ${describePrice(price, scopeLabel)}.${replaced}${suffix}`,
   }
   collector.ops.push(op)
+  const plan = work.plans.get(price.planId)
   work.replaceAssignment({
     id: work.nextId("assignment"),
     planId: price.planId,
     scope,
     franchiseId: franchiseKey,
-    outletId: op.outletId,
+    outletId: targetOutlet,
     term: price.term,
     overrideAnnuallyMinor: price.overrideAnnuallyMinor,
     overrideBiAnnuallyMinor: price.overrideBiAnnuallyMinor,
     approvalStatus: price.needsApproval ? (approve ? "approved" : "pending") : "not_required",
     overrideReason: op.overrideReason,
+    planName: price.planName,
+    catalogAnnuallyMinor: plan?.priceAnnuallyMinor ?? null,
+    catalogBiAnnuallyMinor: plan?.priceBiAnnuallyMinor ?? null,
   })
 }
 
+/**
+ * Prices for the franchise's billable rows.
+ *
+ * A row whose outlet is priced today by an assignment a person made, at a
+ * different price, is a conflict: SIMS is kept and the row says so. Only an
+ * assignment an earlier import made is replaced. Franchise scope needs every
+ * row to agree, no conflicts and no blocked rows, and every billable SIMS
+ * outlet of the franchise to be in the book, so a franchise price never
+ * reaches an outlet nobody looked at.
+ */
 function planPricing(
   franchiseKey: string,
-  rows: readonly ResolvedRow[],
+  billable: readonly ResolvedRow[],
   blockedRows: number,
   work: WorkingState,
   options: BookImportOptions,
   collector: Collector
 ): void {
-  const billable = rows.filter(isBillable)
   if (billable.length === 0) return
 
   const desired = new Map<number, DesiredPrice | null>()
+  const conflicted = new Set<number>()
   for (const row of billable) {
-    desired.set(row.rowNumber, desiredPrice(row, work, options, collector))
+    const price = desiredPrice(row, work, options, collector)
+    desired.set(row.rowNumber, price)
+    const current = price ? effectiveAssignment(work, franchiseKey, row.oid) : null
+    if (price && current && !matchesPrice(current, price) && !isImportedAssignment(current)) {
+      conflicted.add(row.rowNumber)
+      collector.priceConflicts.add(row.rowNumber)
+      const where = current.scope === "franchise" ? "the franchise's" : "this outlet's"
+      const kept = assignmentPriceMinor(current)
+      warn(
+        collector,
+        [row.rowNumber],
+        `SIMS price ${kept === null ? "(none)" : formatMinor(kept)} kept (${where} ${describeAssignment(current)}, set in SIMS); the book says ${formatMinor(price.priceMinor)} (${price.planName}, ${TERM_LABEL[price.term]}). Change it in the Plan Catalog if the book is right.`
+      )
+    }
   }
+
   const prices = billable.map((row) => desired.get(row.rowNumber) ?? null)
   const first = prices[0]
+  const inBook = new Set(billable.map((row) => row.oid))
+  const notInBook = work
+    .outletsOf(franchiseKey)
+    .filter((outlet) => outlet.isActive && outlet.billedBy === "slurp" && !inBook.has(outlet.outletId))
+  const franchiseCurrent = work.assignmentAt(franchiseKey, "franchise", null)
   const franchiseScope =
-    blockedRows === 0 && first !== null && prices.every((price) => price !== null && priceKey(price) === priceKey(first))
+    blockedRows === 0 &&
+    conflicted.size === 0 &&
+    notInBook.length === 0 &&
+    first !== null &&
+    prices.every((price) => price !== null && priceKey(price) === priceKey(first)) &&
+    (!franchiseCurrent || isImportedAssignment(franchiseCurrent) || matchesPrice(franchiseCurrent, first))
 
   if (franchiseScope && first) {
     const rowNumbers = billable.map((row) => row.rowNumber)
-    planAssignment(franchiseKey, "franchise", null, first, rowNumbers, work, options, collector)
+    planAssignment(franchiseKey, "franchise", null, first, franchiseCurrent, rowNumbers, work, options, collector)
 
-    // An outlet's own assignment beats the franchise one, so one that says
-    // something else would hide the book's price.
+    // An outlet's own assignment beats the franchise one. One an earlier
+    // import made that says something else is ended; one a person made never
+    // reaches here, because it is a conflict and rules out franchise scope.
     for (const row of billable) {
       const own = work.assignmentAt(franchiseKey, "outlet", row.oid)
-      if (own && !matchesPrice(own, first)) {
+      if (own && !matchesPrice(own, first) && isImportedAssignment(own)) {
         collector.ops.push({
           kind: "deactivate_assignment",
           assignmentId: own.id,
           rows: [row.rowNumber],
           effect: "update",
-          summary: "End this outlet's own plan assignment, so the franchise price applies.",
+          summary: `End this outlet's earlier imported price (${describeAssignment(own)}), so the franchise price applies.`,
         })
         work.removeAssignment(own.id)
       }
-    }
-
-    const inBook = new Set(rows.map((row) => row.oid))
-    const others = work.outletsOf(franchiseKey).filter((outlet) => outlet.isActive && !inBook.has(outlet.outletId))
-    if (others.length > 0) {
-      warn(
-        collector,
-        rowNumbers,
-        `The franchise price also applies to ${others.length} outlet${others.length === 1 ? "" : "s"} in SIMS that ${others.length === 1 ? "is" : "are"} not in the book (OID ${others.map((outlet) => outlet.outletId).join(", ")}).`
-      )
     }
     return
   }
 
   for (const row of billable) {
     const price = desired.get(row.rowNumber)
-    if (price) {
-      planAssignment(franchiseKey, "outlet", row.oid, price, [row.rowNumber], work, options, collector)
+    if (!price || conflicted.has(row.rowNumber)) continue
+    const current = effectiveAssignment(work, franchiseKey, row.oid)
+    if (current && matchesPrice(current, price)) {
+      planAssignment(franchiseKey, current.scope, row.oid, price, current, [row.rowNumber], work, options, collector)
+    } else {
+      planAssignment(franchiseKey, "outlet", row.oid, price, work.assignmentAt(franchiseKey, "outlet", row.oid), [row.rowNumber], work, options, collector)
     }
   }
 }
@@ -956,12 +1210,11 @@ function peopleKey(people: { pic: BookPerson | null; ccs: BookPerson[] }): strin
 
 function planContacts(
   franchiseKey: string,
-  rows: readonly ResolvedRow[],
+  billable: readonly ResolvedRow[],
   blockedRows: number,
   work: WorkingState,
   collector: Collector
 ): void {
-  const billable = rows.filter(isBillable)
   if (billable.length === 0) return
 
   const people = billable.map(peopleOf)
@@ -971,8 +1224,12 @@ function planContacts(
     }
   }
 
+  const inBook = new Set(billable.map((row) => row.oid))
+  const notInBook = work
+    .outletsOf(franchiseKey)
+    .some((outlet) => outlet.isActive && outlet.billedBy === "slurp" && !inBook.has(outlet.outletId))
   const firstKey = peopleKey(people[0])
-  const franchiseScope = blockedRows === 0 && people.every((entry) => peopleKey(entry) === firstKey)
+  const franchiseScope = blockedRows === 0 && !notInBook && people.every((entry) => peopleKey(entry) === firstKey)
   const targets: ContactTarget[] = franchiseScope
     ? [{ outletId: null, rows: billable.map((row) => row.rowNumber), ...people[0] }]
     : billable.map((row, index) => ({ outletId: row.oid, rows: [row.rowNumber], ...people[index] }))
@@ -1002,6 +1259,7 @@ function planPerson(
   const email = person.email
   if (!email) return
   const scopeLabel = target.outletId === null ? "the franchise" : "this outlet"
+  const roleLabel = role === "pic" ? "renewal PIC" : "CC"
 
   // 1. Who: an existing contact with this email, or a new one.
   const matches = work.contactsByEmail(email)
@@ -1016,14 +1274,33 @@ function planPerson(
     warn(collector, target.rows, `${email}: ${decision.message}`)
     return
   }
-  const slotOutlet = decision.kind === "reuse" && decision.scope === "franchise" ? null : target.outletId
+  if (decision.kind === "reuse" && decision.scope === "franchise" && target.outletId !== null) {
+    // Designating that mapping would make them PIC or CC for every outlet.
+    warn(
+      collector,
+      target.rows,
+      `${existing?.name ?? email} is mapped to the whole franchise in Contacts, so the import did not make them ${roleLabel} for this outlet alone. Designate them by hand.`
+    )
+    return
+  }
   if (role === "pic") {
-    const holder = work.picHolder(franchiseKey, slotOutlet)
+    // Never replace a PIC someone designated: for this slot, or, for an
+    // outlet, for the whole franchise (an outlet PIC would shadow theirs).
+    const holder = work.picHolder(franchiseKey, target.outletId)
     if (holder && holder.contactId !== existing?.id) {
       warn(
         collector,
         target.rows,
-        `${holder.contactName} is already the renewal PIC for ${slotOutlet === null ? "the franchise" : "this outlet"}, so ${email} was not made PIC.`
+        `${holder.contactName} is already the renewal PIC for ${scopeLabel}, so ${email} was not made PIC. Change it by hand if the book is right.`
+      )
+      return
+    }
+    const franchiseHolder = target.outletId === null ? null : work.picHolder(franchiseKey, null)
+    if (franchiseHolder && franchiseHolder.contactId !== existing?.id) {
+      warn(
+        collector,
+        target.rows,
+        `${franchiseHolder.contactName} is the renewal PIC for the whole franchise; the book names ${email} for this outlet. ${franchiseHolder.contactName} was kept; change it by hand if the book is right.`
       )
       return
     }
@@ -1159,27 +1436,38 @@ const PROFILE_FIELDS: Array<[keyof ProfileFields, string]> = [
   ["street", "billing address"],
 ]
 
+/** Every stored field, in write order. `regNoType` travels with `registrationNo`; postcode and state with the address. */
+const ALL_PROFILE_FIELDS: Array<keyof ProfileFields> = [
+  "legalName",
+  "registrationNo",
+  "regNoType",
+  "oldRegistrationNo",
+  "tin",
+  "sstNo",
+  "street",
+  "postcode",
+  "state",
+]
+
 function normalizedField(value: string | null): string {
   return (value ?? "").replace(/\s+/g, " ").trim().toUpperCase()
 }
 
-function sameProfile(left: ProfileFields, right: ProfileFields): boolean {
-  const keys: Array<keyof ProfileFields> = [
-    "legalName",
-    "registrationNo",
-    "regNoType",
-    "oldRegistrationNo",
-    "tin",
-    "sstNo",
-    "street",
-    "postcode",
-    "state",
-  ]
-  return keys.every((key) => (left[key] ?? "").trim() === (right[key] ?? "").trim())
+function isBlank(value: string | null | undefined): boolean {
+  return !value || !value.trim()
 }
 
-function planProfile(franchiseKey: string, rows: readonly ResolvedRow[], work: WorkingState, collector: Collector): void {
-  const billable = rows.filter(isBillable)
+/**
+ * The franchise's billing profile.
+ *
+ * - None yet: created from the book (`source = 'renewal_book'`).
+ * - The book's own, unconfirmed (`renewal_book`, `auto`): fields the book
+ *   fills are kept current. A blank in the book never clears a stored value.
+ * - Anything a person or Bukku set (manual, confirmed, or from Bukku): only
+ *   its empty fields are filled; every field where the book differs is
+ *   reported and kept.
+ */
+function planProfile(franchiseKey: string, billable: readonly ResolvedRow[], work: WorkingState, collector: Collector): void {
   if (billable.length === 0) return
   const rowNumbers = billable.map((row) => row.rowNumber)
 
@@ -1193,7 +1481,7 @@ function planProfile(franchiseKey: string, rows: readonly ResolvedRow[], work: W
   }
 
   const pick = (field: keyof ProfileFields): string | null =>
-    billable.map((row) => row.billing[field]).find((value) => Boolean(value && value.trim())) ?? null
+    billable.map((row) => row.billing[field]).find((value) => !isBlank(value)) ?? null
   const desired: ProfileFields = {
     legalName: pick("legalName"),
     registrationNo: pick("registrationNo"),
@@ -1205,35 +1493,63 @@ function planProfile(franchiseKey: string, rows: readonly ResolvedRow[], work: W
     postcode: pick("postcode"),
     state: pick("state"),
   }
-  if (!desired.legalName) {
-    warn(collector, rowNumbers, "Company Name is blank, so no billing profile was written.")
-    return
-  }
 
   const current = work.profile(franchiseKey)
-  if (current && sameProfile(current, desired)) return
-  if (current && current.matchStatus === "manual") {
-    warn(collector, rowNumbers, "The billing profile was entered by hand, so the book did not change it.")
-    return
-  }
-  if (current && current.source !== "renewal_book") {
-    warn(collector, rowNumbers, "The billing profile is linked to Bukku, so the book did not change it.")
+  if (!current) {
+    if (!desired.legalName) {
+      warn(collector, rowNumbers, "Company Name is blank, so no billing profile was written.")
+      return
+    }
+    const fields: Partial<ProfileFields> = {}
+    for (const field of ALL_PROFILE_FIELDS) if (!isBlank(desired[field])) fields[field] = desired[field]
+    collector.ops.push({
+      kind: "write_profile",
+      mode: "create",
+      fields,
+      rows: rowNumbers,
+      effect: "create",
+      summary: `Create the billing profile for ${desired.legalName}.`,
+    })
+    work.setProfile({ ...desired, franchiseId: franchiseKey, source: "renewal_book", matchStatus: "auto" })
     return
   }
 
-  const changed = current
-    ? PROFILE_FIELDS.filter(([field]) => normalizedField(current[field]) !== normalizedField(desired[field])).map(([, label]) => label)
-    : []
+  const ours = current.source === "renewal_book" && current.matchStatus === "auto"
+  const fields: Partial<ProfileFields> = {}
+  const changedLabels: string[] = []
+  const differences: string[] = []
+  for (const [field, label] of PROFILE_FIELDS) {
+    const wanted = desired[field]
+    if (isBlank(wanted) || normalizedField(current[field]) === normalizedField(wanted)) continue
+    if (isBlank(current[field]) || ours) {
+      fields[field] = wanted
+      changedLabels.push(label)
+      if (field === "registrationNo") fields.regNoType = desired.regNoType
+      if (field === "street") {
+        fields.postcode = desired.postcode ?? current.postcode
+        fields.state = desired.state ?? current.state
+      }
+    } else {
+      differences.push(`${label} "${current[field]}" (the book says "${wanted}")`)
+    }
+  }
+  if (differences.length > 0) {
+    const who = current.source === "bukku" ? "linked to Bukku" : current.matchStatus === "manual" ? "entered by hand" : "confirmed by staff"
+    warn(collector, rowNumbers, `The billing profile was ${who}, so SIMS was kept for ${differences.join("; ")}.`)
+  }
+  if (changedLabels.length === 0) return
+
   collector.ops.push({
     kind: "write_profile",
-    profile: desired,
+    mode: ours ? "update" : "fill",
+    fields,
     rows: rowNumbers,
-    effect: current ? "update" : "create",
-    summary: current
-      ? `Update the billing profile (${changed.join(", ") || "address details"}).`
-      : `Create the billing profile for ${desired.legalName}.`,
+    effect: "update",
+    summary: ours
+      ? `Update the billing profile (${changedLabels.join(", ")}).`
+      : `Fill the billing profile's empty ${changedLabels.join(", ")}.`,
   })
-  work.setProfile({ ...desired, franchiseId: franchiseKey, source: "renewal_book", matchStatus: "auto" })
+  work.setProfile({ ...current, ...fields })
 }
 
 // ---------------------------------------------------------------------------
@@ -1249,7 +1565,48 @@ export function planBookImport(
   const work = new WorkingState(state)
   const { groups, rejected } = resolveBookRows(rows, work)
   const franchises = groups.map((group) => planFranchise(group, work, options))
-  return { groups, rejected, franchises, ...summarizeOutcomes(rows, rejected, franchises) }
+  return {
+    groups,
+    rejected,
+    franchises,
+    ...summarizeOutcomes(rows, rejected, franchises),
+    approvals: franchises.flatMap((franchise) => franchise.approvals),
+  }
+}
+
+/**
+ * Counts for a run that stopped before its final tally (interrupted or
+ * failed): only what the saved row outcomes show. The write totals are not
+ * kept per row, so they read zero.
+ */
+export function countSavedRows(rows: readonly RowOutcome[]): ImportCounts {
+  const counts: ImportCounts = {
+    rows: rows.length,
+    create: 0,
+    update: 0,
+    unchanged: 0,
+    error: 0,
+    warning: 0,
+    franchises: new Set(rows.map((row) => row.fid)).size,
+    assignmentsCreated: 0,
+    assignmentsNeedingApproval: 0,
+    assignmentsApproved: 0,
+    assignmentsEnded: 0,
+    contactsCreated: 0,
+    picsSet: 0,
+    ccsSet: 0,
+    profilesWritten: 0,
+    subscriptionsUpdated: 0,
+    expiryMismatches: 0,
+    priceConflicts: 0,
+    failedFranchises: 0,
+  }
+  for (const row of rows) {
+    counts[row.status] += 1
+    if (row.warnings.length > 0) counts.warning += 1
+    if (row.expiryMismatch) counts.expiryMismatches += 1
+  }
+  return counts
 }
 
 /**
@@ -1297,10 +1654,13 @@ export function summarizeOutcomes(
     profilesWritten: 0,
     subscriptionsUpdated: 0,
     expiryMismatches: 0,
+    priceConflicts: 0,
+    failedFranchises: failed.size,
   }
 
   for (const plan of franchises) {
     if (failed.has(plan.franchiseKey)) continue
+    counts.priceConflicts += plan.priceConflicts.size
     for (const op of plan.ops) {
       switch (op.kind) {
         case "create_assignment":

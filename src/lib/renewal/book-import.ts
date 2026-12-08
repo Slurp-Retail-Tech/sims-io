@@ -31,12 +31,15 @@ import type { ParsedBookRow } from "./book-import-parse.ts"
 import {
   NEW_ID_PREFIX,
   WorkingState,
+  buildFranchiseAliases,
   planBookImport,
   planFranchise,
+  countSavedRows,
   summarizeOutcomes,
   validateImportOptions,
 } from "./book-import-plan.ts"
 import type {
+  ApprovalItem,
   AssignmentSnapshot,
   BookImportOptions,
   BookImportState,
@@ -55,6 +58,8 @@ import { parseAmountToMinor } from "./money.ts"
 import type { Channel } from "./pic-resolution.ts"
 import type { ApprovalStatus, AssignmentScope, BillingTerm } from "./plan-resolution.ts"
 import { createAssignmentOn, deactivateAssignment, decideAssignmentOverride, listPlans, lockFranchise } from "./plans.ts"
+import { recordSwitchEvent } from "./billing-switches.ts"
+import { BOOK_IMPORT_EVENT_SOURCE, buildOutletUpdate, buildProfileWrite } from "./book-import-apply.ts"
 import { setContactChannelsOn, setRenewalDesignationOn } from "./renewal-contacts.ts"
 import { loadRenewalSettings } from "./settings.ts"
 
@@ -78,6 +83,8 @@ export type BookImportReport = {
   thresholdPercent: number
   counts: ImportCounts
   rows: RowOutcome[]
+  /** Agreed prices the commit would approve (dry run) or approved (commit). */
+  approvals: ApprovalItem[]
 }
 
 export type BookImportCommitReport = BookImportReport & {
@@ -95,6 +102,8 @@ export type BookImportRunSummary = {
   status: BookImportRunStatus
   approvePrices: boolean
   counts: ImportCounts | null
+  /** Row outcomes saved so far; for a run that stopped part-way, the franchises that finished. */
+  savedRows: number
   errorMessage: string | null
   createdByName: string | null
   startedAt: string
@@ -145,7 +154,8 @@ function placeholders(values: readonly unknown[]): string {
  * rules see it.
  */
 export async function loadBookState(db: Queryable, scope: StateScope): Promise<BookImportState> {
-  const franchiseAliases = new Map<string, string>()
+  let franchiseAliases = new Map<string, string>()
+  let ambiguousFids = new Map<string, string[]>()
   const keyOf = new Map<string, string>()
   const keys = new Set<string>(scope.fids)
 
@@ -155,15 +165,17 @@ export async function loadBookState(db: Queryable, scope: StateScope): Promise<B
         WHERE external_id IN (${placeholders(scope.fids)}) OR fid IN (${placeholders(scope.fids)})`,
       [...scope.fids, ...scope.fids]
     )
-    for (const row of merchantRows as Array<{ external_id: string | null; fid: string | null }>) {
-      if (!row.external_id) continue
-      keys.add(row.external_id)
-      keyOf.set(row.external_id, row.external_id)
-      if (row.fid && row.fid !== row.external_id) {
-        franchiseAliases.set(row.fid, row.external_id)
-        keyOf.set(row.fid, row.external_id)
-      }
+    const merchants = (merchantRows as Array<{ external_id: string | null; fid: string | null }>).map((row) => ({
+      externalId: row.external_id === null ? null : String(row.external_id),
+      fid: row.fid === null ? null : String(row.fid),
+    }))
+    for (const merchant of merchants) {
+      if (!merchant.externalId) continue
+      keys.add(merchant.externalId)
+      keyOf.set(merchant.externalId, merchant.externalId)
     }
+    ;({ aliases: franchiseAliases, ambiguous: ambiguousFids } = buildFranchiseAliases(merchants))
+    for (const [fid, key] of franchiseAliases) keyOf.set(fid, key)
   }
   const keyList = [...keys]
   const canonical = (franchiseId: string): string => keyOf.get(franchiseId) ?? franchiseId
@@ -176,7 +188,7 @@ export async function loadBookState(db: Queryable, scope: StateScope): Promise<B
   if (keyList.length > 0) {
     const [subscriptionRows] = await db.query<RowDataPacket[]>(
       `SELECT id, franchise_id, outlet_id, outlet_name, valid_until_date, billed_by, reseller_name,
-              billing_hold, hold_reason, is_active, ship_to_address
+              billing_hold, hold_reason, is_active, activity_set_by, ship_to_address
          FROM outlet_subscriptions
         WHERE deleted_at IS NULL AND franchise_id IN (${placeholders(keyList)})`,
       keyList
@@ -193,15 +205,18 @@ export async function loadBookState(db: Queryable, scope: StateScope): Promise<B
         billingHold: Number(row.billing_hold) === 1,
         holdReason: row.hold_reason ?? null,
         isActive: Number(row.is_active) === 1,
+        activitySetBy: row.activity_set_by === "pos" || row.activity_set_by === "staff" ? row.activity_set_by : null,
         shipToAddress: row.ship_to_address ?? null,
       })
     }
 
     const [assignmentRows] = await db.query<RowDataPacket[]>(
-      `SELECT id, plan_id, scope, franchise_id, outlet_id, default_billing_plan,
-              override_price_annually, override_price_bi_annually, approval_status, override_reason
-         FROM subscription_plan_assignments
-        WHERE is_active = 1 AND deleted_at IS NULL AND franchise_id IN (${placeholders(keyList)})`,
+      `SELECT a.id, a.plan_id, a.scope, a.franchise_id, a.outlet_id, a.default_billing_plan,
+              a.override_price_annually, a.override_price_bi_annually, a.approval_status, a.override_reason,
+              p.plan_name, p.price_annually, p.price_bi_annually
+         FROM subscription_plan_assignments a
+         LEFT JOIN subscription_plans p ON p.id = a.plan_id
+        WHERE a.is_active = 1 AND a.deleted_at IS NULL AND a.franchise_id IN (${placeholders(keyList)})`,
       keyList
     )
     for (const row of assignmentRows) {
@@ -216,6 +231,9 @@ export async function loadBookState(db: Queryable, scope: StateScope): Promise<B
         overrideBiAnnuallyMinor: parseAmountToMinor(row.override_price_bi_annually),
         approvalStatus: row.approval_status as ApprovalStatus,
         overrideReason: row.override_reason ?? null,
+        planName: row.plan_name ?? `Plan ${row.plan_id}`,
+        catalogAnnuallyMinor: parseAmountToMinor(row.price_annually),
+        catalogBiAnnuallyMinor: parseAmountToMinor(row.price_bi_annually),
       })
     }
 
@@ -270,7 +288,7 @@ export async function loadBookState(db: Queryable, scope: StateScope): Promise<B
     priceBiAnnuallyMinor: plan.priceBiAnnuallyMinor,
   }))
 
-  return { subscriptions, assignments, plans, contacts, picHolders, profiles, franchiseAliases }
+  return { subscriptions, assignments, plans, contacts, picHolders, profiles, franchiseAliases, ambiguousFids }
 }
 
 /** Contacts sharing an email or a phone with the book, the same match `findDuplicateContacts` makes. */
@@ -379,7 +397,11 @@ async function prepare(bytes: Buffer, input: ImportOptionsInput): Promise<Prepar
     parsed,
     state,
     options: {
-      ...input,
+      planByTier: input.planByTier,
+      defaultPlanId: input.defaultPlanId,
+      approvePrices: input.approvePrices,
+      approvedKeys: input.approvedKeys === null ? null : new Set(input.approvedKeys),
+      fileSha256: sha256Of(bytes),
       thresholdPercent: settings.overrideVarianceThresholdPct,
       importDate: todayInAppZone(),
     },
@@ -394,7 +416,9 @@ export async function dryRunBookImport(
 ): Promise<BookImportReport> {
   // Planned with the options as given, approve box included, so the report
   // shows exactly what committing those options would write.
-  const prepared = await prepare(bytes, input)
+  // The dry run lists every price it would approve; the confirmation shows
+  // that list, and commit approves only what is on it.
+  const prepared = await prepare(bytes, { ...input, approvedKeys: null })
   const plan = planBookImport(prepared.parsed.rows, prepared.state, prepared.options)
   return {
     fileName,
@@ -404,6 +428,7 @@ export async function dryRunBookImport(
     thresholdPercent: prepared.options.thresholdPercent,
     counts: plan.counts,
     rows: plan.rows,
+    approvals: plan.approvals,
   }
 }
 
@@ -412,7 +437,12 @@ export async function dryRunBookImport(
  * own transaction, re-planned on fresh state. Records the run.
  *
  * `expectedSha256` is the dry run's: a commit of a different file than the
- * one previewed is refused.
+ * one previewed is refused. Approving prices applies only to the approvals
+ * the dry run listed (`input.approvedKeys`, which carry that hash).
+ *
+ * Each franchise's row outcomes are appended to the run record inside its
+ * own transaction, so a run that stops part-way still shows which
+ * franchises were saved; running the same book again finishes the rest.
  */
 export async function commitBookImport(params: {
   fileName: string
@@ -446,21 +476,40 @@ async function runCommit(
   params: { fileName: string; bytes: Buffer; input: ImportOptionsInput; userId: string },
   sha256: string
 ): Promise<BookImportCommitReport> {
-  const prepared = await prepare(params.bytes, params.input)
+  const input: ImportOptionsInput = {
+    ...params.input,
+    approvedKeys: params.input.approvePrices ? (params.input.approvedKeys ?? []) : null,
+  }
+  const prepared = await prepare(params.bytes, input)
   const plan = planBookImport(prepared.parsed.rows, prepared.state, prepared.options)
 
   const [inserted] = await getPool().query<ResultSetHeader>(
-    `INSERT INTO renewal_book_imports (file_name, file_sha256, status, approve_prices, options_json, created_by_user_id)
-     VALUES (?, ?, 'running', ?, ?, ?)`,
+    `INSERT INTO renewal_book_imports (file_name, file_sha256, status, approve_prices, options_json, rows_json, created_by_user_id)
+     VALUES (?, ?, 'running', ?, ?, JSON_ARRAY(), ?)`,
     [
       params.fileName.slice(0, 255),
       sha256,
-      params.input.approvePrices ? 1 : 0,
-      JSON.stringify({ planByTier: params.input.planByTier, defaultPlanId: params.input.defaultPlanId }),
+      input.approvePrices ? 1 : 0,
+      JSON.stringify({
+        planByTier: input.planByTier,
+        defaultPlanId: input.defaultPlanId,
+        approvedKeys: input.approvedKeys?.length ?? 0,
+      }),
       params.userId,
     ]
   )
   const runId = String(inserted.insertId)
+
+  /** Append one franchise's row outcomes to the run, on the connection given. */
+  const recordProgress = async (db: Queryable, rows: RowOutcome[]): Promise<void> => {
+    if (rows.length === 0) return
+    await db.query<ResultSetHeader>(
+      `UPDATE renewal_book_imports
+          SET rows_json = JSON_MERGE_PRESERVE(COALESCE(rows_json, JSON_ARRAY()), CAST(? AS JSON))
+        WHERE id = ?`,
+      [JSON.stringify(rows), runId]
+    )
+  }
 
   try {
     const finalPlans: FranchisePlan[] = []
@@ -481,6 +530,8 @@ async function runCommit(
             userId: params.userId,
             thresholdPercent: prepared.options.thresholdPercent,
           })
+          // Inside the transaction: the outcome is recorded exactly when the writes are.
+          await recordProgress(connection, summarizeOutcomes(group.rows, new Map(), [replanned]).rows)
           return replanned
         })
         finalPlans.push(executed)
@@ -494,17 +545,22 @@ async function runCommit(
         }
         failed.set(group.franchiseKey, message)
         finalPlans.push(planned)
+        await recordProgress(
+          getPool(),
+          summarizeOutcomes(group.rows, new Map(), [planned], new Map([[group.franchiseKey, message]])).rows
+        ).catch(() => undefined)
       }
     }
 
     const summary = summarizeOutcomes(prepared.parsed.rows, plan.rejected, finalPlans, failed)
+    const approvals = finalPlans.filter((entry) => !failed.has(entry.franchiseKey)).flatMap((entry) => entry.approvals)
     await getPool().query<ResultSetHeader>(
       `UPDATE renewal_book_imports
           SET status = 'completed', counts_json = ?, rows_json = ?, finished_at = NOW(3)
         WHERE id = ?`,
       [JSON.stringify(summary.counts), JSON.stringify(summary.rows), runId]
     )
-    log.info("Renewal book import committed", { runId, ...summary.counts, failedFranchises: failed.size })
+    log.info("Renewal book import committed", { runId, ...summary.counts })
 
     return {
       runId,
@@ -515,6 +571,7 @@ async function runCommit(
       thresholdPercent: prepared.options.thresholdPercent,
       counts: summary.counts,
       rows: summary.rows,
+      approvals,
       failedFranchises: failed.size,
     }
   } catch (error) {
@@ -534,15 +591,6 @@ async function runCommit(
 
 type ExecutionContext = { userId: string; thresholdPercent: number }
 
-const SUBSCRIPTION_COLUMNS: Array<[keyof Extract<PlannedOp, { kind: "update_subscription" }>["changes"], string]> = [
-  ["billedBy", "billed_by"],
-  ["resellerName", "reseller_name"],
-  ["isActive", "is_active"],
-  ["billingHold", "billing_hold"],
-  ["holdReason", "hold_reason"],
-  ["shipToAddress", "ship_to_address"],
-]
-
 async function executeOps(
   connection: PoolConnection,
   franchiseKey: string,
@@ -560,23 +608,37 @@ async function executeOps(
   for (const op of ops) {
     switch (op.kind) {
       case "update_subscription": {
-        const sets: string[] = []
-        const values: unknown[] = []
-        for (const [field, column] of SUBSCRIPTION_COLUMNS) {
-          if (!(field in op.changes)) continue
-          const value = op.changes[field]
-          sets.push(`${column} = ?`)
-          values.push(typeof value === "boolean" ? (value ? 1 : 0) : value)
-        }
-        // Migration 046 records who switched an outlet off, so the POS sync
-        // only turns back on the outlets POS itself turned off.
-        if ("isActive" in op.changes) {
-          sets.push(op.changes.isActive ? "inactive_by = NULL" : "inactive_by = 'staff'")
-        }
-        await connection.query<ResultSetHeader>(
-          `UPDATE outlet_subscriptions SET ${sets.join(", ")} WHERE id = ? AND franchise_id = ?`,
-          [...values, op.subscriptionId, franchiseKey]
+        // Read under lock and re-applied, so the audit events record what
+        // the row really was, and a staff edit since the plan is respected.
+        const [rows] = await connection.query<RowDataPacket[]>(
+          `SELECT is_active, activity_set_by, billing_hold, hold_reason, billed_by, reseller_name, ship_to_address
+             FROM outlet_subscriptions WHERE id = ? AND franchise_id = ? AND deleted_at IS NULL FOR UPDATE`,
+          [op.subscriptionId, franchiseKey]
         )
+        const row = rows[0]
+        if (!row) {
+          throw new FranchiseConflictError(`Outlet ${op.outletId} left SIMS while the import ran. Re-run the import.`)
+        }
+        const update = buildOutletUpdate(
+          {
+            isActive: Number(row.is_active) === 1,
+            activitySetBy: row.activity_set_by === "pos" || row.activity_set_by === "staff" ? row.activity_set_by : null,
+            billingHold: Number(row.billing_hold) === 1,
+            holdReason: row.hold_reason ?? null,
+            billedBy: row.billed_by === "reseller" ? "reseller" : "slurp",
+            resellerName: row.reseller_name ?? null,
+            shipToAddress: row.ship_to_address ?? null,
+          },
+          op.changes,
+          op.subscriptionId,
+          franchiseKey
+        )
+        if (update.sql) {
+          await connection.query<ResultSetHeader>(update.sql, update.values)
+        }
+        for (const event of update.events) {
+          await recordSwitchEvent(connection, franchiseKey, op.outletId, event, context.userId, BOOK_IMPORT_EVENT_SOURCE)
+        }
         break
       }
       case "create_assignment": {
@@ -670,7 +732,7 @@ async function executeOps(
         break
       }
       case "write_profile":
-        await writeBookProfile(connection, franchiseKey, op.profile, context.userId)
+        await writeBookProfile(connection, franchiseKey, op, context.userId)
         break
     }
   }
@@ -691,51 +753,31 @@ async function insertPhones(
 }
 
 /**
- * Write a book-sourced billing profile. Refuses, rolling the franchise back,
- * if a person or a Bukku import claimed the profile since it was read.
- * An update keeps the profile's match status, so a confirmed one stays so.
+ * Write a planned billing profile (see `buildProfileWrite`). A create finds
+ * no profile under lock; an update finds the book's own unconfirmed one. If
+ * a person or a Bukku import got there first, the franchise rolls back. A
+ * fill only touches empty columns, so it is safe whatever happened.
  */
 async function writeBookProfile(
   connection: PoolConnection,
   franchiseKey: string,
-  profile: Extract<PlannedOp, { kind: "write_profile" }>["profile"],
+  op: Extract<PlannedOp, { kind: "write_profile" }>,
   userId: string
 ): Promise<void> {
-  const [rows] = await connection.query<RowDataPacket[]>(
-    `SELECT source, match_status FROM renewal_billing_profiles WHERE franchise_id = ? FOR UPDATE`,
-    [franchiseKey]
-  )
-  const current = rows[0] as { source: string; match_status: string } | undefined
-  if (current && (current.source !== "renewal_book" || current.match_status === "manual")) {
-    throw new FranchiseConflictError("The billing profile was edited or linked to Bukku while the import ran. Re-run the import.")
+  if (op.mode === "create") {
+    const [rows] = await connection.query<RowDataPacket[]>(
+      `SELECT id FROM renewal_billing_profiles WHERE franchise_id = ? FOR UPDATE`,
+      [franchiseKey]
+    )
+    if (rows.length > 0) {
+      throw new FranchiseConflictError("A billing profile was added while the import ran. Re-run the import.")
+    }
   }
-  await connection.query<ResultSetHeader>(
-    `INSERT INTO renewal_billing_profiles
-       (franchise_id, bukku_contact_code, legal_name, reg_no_type, registration_no, old_registration_no,
-        tin, sst_no, billing_street, billing_city, billing_state, billing_postcode, billing_country,
-        source, match_status, updated_by_user_id)
-     VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'renewal_book', 'auto', ?)
-     ON DUPLICATE KEY UPDATE
-       legal_name = VALUES(legal_name), reg_no_type = VALUES(reg_no_type),
-       registration_no = VALUES(registration_no), old_registration_no = VALUES(old_registration_no),
-       tin = VALUES(tin), sst_no = VALUES(sst_no), billing_street = VALUES(billing_street),
-       billing_state = VALUES(billing_state), billing_postcode = VALUES(billing_postcode),
-       billing_country = VALUES(billing_country), updated_by_user_id = VALUES(updated_by_user_id)`,
-    [
-      franchiseKey,
-      profile.legalName,
-      profile.regNoType,
-      profile.registrationNo,
-      profile.oldRegistrationNo,
-      profile.tin,
-      profile.sstNo,
-      profile.street,
-      profile.state,
-      profile.postcode,
-      profile.street ? "MY" : null,
-      userId,
-    ]
-  )
+  const write = buildProfileWrite(op.mode, franchiseKey, op.fields, userId)
+  const [result] = await connection.query<ResultSetHeader>(write.sql, write.values)
+  if (write.expectOneRow && result.affectedRows !== 1) {
+    throw new FranchiseConflictError("The billing profile was edited, confirmed or linked to Bukku while the import ran. Re-run the import.")
+  }
   await refreshOpenDocuments([franchiseKey], connection)
 }
 
@@ -744,6 +786,7 @@ async function writeBookProfile(
 // ---------------------------------------------------------------------------
 
 const RUN_COLUMNS = `r.id, r.file_name, r.file_sha256, r.approve_prices, r.counts_json, r.error_message,
+  COALESCE(JSON_LENGTH(r.rows_json), 0) AS saved_rows,
   r.started_at, r.finished_at, u.name AS created_by_name,
   CASE WHEN r.status = 'running' AND r.started_at < NOW(3) - INTERVAL 1 HOUR THEN 'interrupted'
        ELSE r.status END AS status`
@@ -768,6 +811,7 @@ function mapRun(row: RowDataPacket): BookImportRunSummary {
     status: row.status as BookImportRunStatus,
     approvePrices: Number(row.approve_prices) === 1,
     counts: parseJson<ImportCounts>(row.counts_json),
+    savedRows: Number(row.saved_rows ?? 0),
     errorMessage: row.error_message ?? null,
     createdByName: row.created_by_name ?? null,
     startedAt: String(row.started_at),
@@ -796,5 +840,9 @@ export async function getBookImportRun(runId: string, db: Queryable = getPool())
   )
   const row = rows[0]
   if (!row) return null
-  return { ...mapRun(row), rows: parseJson<RowOutcome[]>(row.rows_json) ?? [] }
+  const run = mapRun(row)
+  const saved = parseJson<RowOutcome[]>(row.rows_json) ?? []
+  // A run that stopped early has no tally, only the rows saved as each
+  // franchise committed; count those so they can be shown.
+  return { ...run, counts: run.counts ?? (saved.length > 0 ? countSavedRows(saved) : null), rows: saved }
 }

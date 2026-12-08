@@ -6,6 +6,9 @@ import type { BookFlags, BookPerson, ParsedBookRow } from "./book-import-parse.t
 import {
   IMPORT_REASON_PREFIX,
   WorkingState,
+  approvalKey,
+  buildFranchiseAliases,
+  countSavedRows,
   defaultPlanByTier,
   parseImportOptionsInput,
   planBookImport,
@@ -33,11 +36,15 @@ const OPTIONS: BookImportOptions = {
   planByTier: { essential: "11", meal: "12" },
   defaultPlanId: "11",
   approvePrices: false,
+  approvedKeys: null,
+  fileSha256: "a".repeat(64),
   thresholdPercent: 15,
   importDate: "2026-12-08",
 }
 
-const ACTIVE: BookFlags = { billedBy: "slurp", resellerName: null, isActive: true, hold: { kind: "clear" } }
+const ACTIVE: BookFlags = { reseller: null, activity: { kind: "none" }, hold: { kind: "none" }, saysActive: true }
+const CLOSED: BookFlags = { reseller: null, activity: { kind: "off", reason: "Status CLOSED" }, hold: { kind: "none" }, saysActive: false }
+const BLANK: BookFlags = { reseller: null, activity: { kind: "none" }, hold: { kind: "none" }, saysActive: false }
 
 function person(slot: 1 | 2 | 3, email: string, mobiles: string[] = [], name: string | null = `Person ${slot}`): BookPerson {
   return { slot, name, email, mobiles }
@@ -88,7 +95,27 @@ function subscription(franchiseId: string, outletId: string, overrides: Partial<
     billingHold: false,
     holdReason: null,
     isActive: true,
+    activitySetBy: null,
     shipToAddress: null,
+    ...overrides,
+  }
+}
+
+/** A live assignment; `overrideReason: null` is one a person made in SIMS. */
+function assignment(overrides: Partial<AssignmentSnapshot> & { id: string }): AssignmentSnapshot {
+  return {
+    planId: "11",
+    scope: "franchise",
+    franchiseId: "9001",
+    outletId: null,
+    term: "annually",
+    overrideAnnuallyMinor: null,
+    overrideBiAnnuallyMinor: null,
+    approvalStatus: "not_required",
+    overrideReason: null,
+    planName: "Essential",
+    catalogAnnuallyMinor: 120000,
+    catalogBiAnnuallyMinor: 66000,
     ...overrides,
   }
 }
@@ -102,6 +129,7 @@ function state(overrides: Partial<BookImportState> = {}): BookImportState {
     picHolders: [],
     profiles: [],
     franchiseAliases: new Map(),
+    ambiguousFids: new Map(),
     ...overrides,
   }
 }
@@ -131,7 +159,7 @@ test("a single-outlet franchise on the catalog price: franchise plan, new PIC, n
     assert.equal(assignment.scope, "franchise")
     assert.equal(assignment.planId, "11")
     assert.equal(assignment.overrideAnnuallyMinor, null, "the catalog price needs no override")
-    assert.equal(assignment.overrideReason, null)
+    assert.equal(assignment.overrideReason, `${IMPORT_REASON_PREFIX} 2026-12-08`, "marks it as the import's, so a later import may supersede it")
     assert.equal(assignment.needsApproval, false)
   }
   const contact = ops[1]
@@ -159,10 +187,17 @@ test("re-planning the same book against the state it produced changes nothing", 
     row({ fid: "9001", oid: "1", flags: { ...ACTIVE, hold: { kind: "set", reason: `${BOOK_HOLD_PREFIX}MIA` } }, shipToAddress: "LOT 5" }),
     row({ fid: "9001", oid: "2", priceMinor: 60000, people: [person(1, "a@contoh.test"), person(2, "cc@contoh.test")] }),
     row({ fid: "9002", oid: "1", people: [person(1, "shared@books.test"), person(2, "cc2@contoh.test", ["+60198765432"])] }),
-    row({ fid: "9003", oid: "1", people: [person(1, "shared@books.test")], flags: { ...ACTIVE, billedBy: "reseller", resellerName: "CONTOH RESELLER" } }),
+    row({ fid: "9003", oid: "1", people: [person(1, "shared@books.test")], flags: { ...ACTIVE, reseller: "CONTOH RESELLER" } }),
+    row({ fid: "9004", oid: "1", flags: CLOSED }),
   ]
   const snapshot = state({
-    subscriptions: [subscription("9001", "1"), subscription("9001", "2"), subscription("9002", "1"), subscription("9003", "1")],
+    subscriptions: [
+      subscription("9001", "1"),
+      subscription("9001", "2"),
+      subscription("9002", "1"),
+      subscription("9003", "1"),
+      subscription("9004", "1"),
+    ],
   })
   const { first, second } = planTwice(rows, snapshot, { ...OPTIONS, approvePrices: true })
   assert.ok(first.some((plan) => plan.ops.length > 0))
@@ -211,18 +246,12 @@ test("approve imported prices: new overrides are approved on creation, and earli
   assert.equal(fresh.counts.assignmentsApproved, 1)
   assert.equal(fresh.counts.assignmentsNeedingApproval, 0)
 
-  const pending: AssignmentSnapshot = {
+  const pending = assignment({
     id: "501",
-    planId: "11",
-    scope: "franchise",
-    franchiseId: "9001",
-    outletId: null,
-    term: "annually",
     overrideAnnuallyMinor: 100000,
-    overrideBiAnnuallyMinor: null,
     approvalStatus: "pending",
     overrideReason: `${IMPORT_REASON_PREFIX} 2026-12-01`,
-  }
+  })
   const later = planBookImport(rows, state({ subscriptions: [subscription("9001", "1")], assignments: [pending] }), {
     ...OPTIONS,
     approvePrices: true,
@@ -249,20 +278,10 @@ test("approve imported prices: new overrides are approved on creation, and earli
   assert.match(rejected.rows[0].warnings.join(" "), /rejected before/)
 })
 
-test("a different existing assignment is replaced, and an outlet's own one ends under a franchise price", () => {
-  const franchiseWide: AssignmentSnapshot = {
-    id: "601",
-    planId: "12",
-    scope: "franchise",
-    franchiseId: "9001",
-    outletId: null,
-    term: "annually",
-    overrideAnnuallyMinor: null,
-    overrideBiAnnuallyMinor: null,
-    approvalStatus: "not_required",
-    overrideReason: null,
-  }
-  const outletOwn: AssignmentSnapshot = { ...franchiseWide, id: "602", scope: "outlet", outletId: "2", planId: "11", overrideAnnuallyMinor: 90000 }
+test("an earlier imported assignment is superseded, and an outlet's own imported one ends under a franchise price", () => {
+  const imported = `${IMPORT_REASON_PREFIX} 2026-11-01`
+  const franchiseWide = assignment({ id: "601", planId: "12", planName: "Meal", overrideReason: imported })
+  const outletOwn = assignment({ id: "602", scope: "outlet", outletId: "2", overrideAnnuallyMinor: 90000, overrideReason: imported })
   const plan = planBookImport(
     [row({ fid: "9001", oid: "1" }), row({ fid: "9001", oid: "2" })],
     state({ subscriptions: [subscription("9001", "1"), subscription("9001", "2")], assignments: [franchiseWide, outletOwn] }),
@@ -271,16 +290,64 @@ test("a different existing assignment is replaced, and an outlet's own one ends 
   const ops = plan.franchises[0].ops.filter((op) => op.kind.endsWith("assignment"))
   assert.deepEqual(kinds(ops), ["create_assignment", "deactivate_assignment"])
   assert.equal(ops[0].effect, "update", "it supersedes the franchise's old plan")
+  assert.match(ops[0].summary, /Replaces the earlier imported Meal, 1 year, RM 1,200.00/)
   assert.equal(ops[1].kind === "deactivate_assignment" && ops[1].assignmentId, "602")
+  assert.equal(plan.counts.priceConflicts, 0)
 })
 
-test("the franchise price warns about SIMS outlets the book does not list", () => {
+test("a price staff set in SIMS is kept and reported, whether franchise-wide or the outlet's own", () => {
+  // Franchise-wide, set by hand at RM 1,500: the book's RM 1,200 is a conflict.
+  const staffFranchise = assignment({ id: "701", overrideAnnuallyMinor: 150000, overrideReason: "Agreed by sales" })
+  const plan = planBookImport(
+    [row({ fid: "9001", oid: "1" }), row({ fid: "9001", oid: "2" })],
+    state({ subscriptions: [subscription("9001", "1"), subscription("9001", "2")], assignments: [staffFranchise] }),
+    OPTIONS
+  )
+  assert.deepEqual(plan.franchises[0].ops.filter((op) => op.kind.endsWith("assignment")), [], "nothing replaces it")
+  assert.match(
+    plan.rows[0].warnings.join(" "),
+    /SIMS price RM 1,500.00 kept \(the franchise's Essential, 1 year, RM 1,500.00, set in SIMS\); the book says RM 1,200.00/
+  )
+  assert.equal(plan.counts.priceConflicts, 2)
+  assert.equal(plan.rows[0].status, "create", "the rest of the row still imports")
+
+  // The outlet's own, set by hand with no override (catalog, other plan): kept; the other outlet is priced alone.
+  const staffOutlet = assignment({ id: "702", scope: "outlet", outletId: "2", planId: "12", planName: "Meal" })
+  const mixed = planBookImport(
+    [row({ fid: "9001", oid: "1" }), row({ fid: "9001", oid: "2" })],
+    state({ subscriptions: [subscription("9001", "1"), subscription("9001", "2")], assignments: [staffOutlet] }),
+    OPTIONS
+  )
+  const created = mixed.franchises[0].ops.filter((op) => op.kind === "create_assignment")
+  assert.deepEqual(
+    created.map((op) => op.kind === "create_assignment" && [op.scope, op.outletId]),
+    [["outlet", "1"]],
+    "no franchise price over a conflict; outlet 2 keeps staff's plan"
+  )
+  assert.equal(mixed.franchises[0].ops.filter((op) => op.kind === "deactivate_assignment").length, 0)
+  assert.match(mixed.rows[1].warnings.join(" "), /SIMS price RM 1,200.00 kept \(this outlet's Meal/)
+  assert.equal(mixed.counts.priceConflicts, 1)
+})
+
+test("a billable SIMS outlet missing from the book keeps prices and PICs per outlet", () => {
   const plan = planBookImport(
     [row({ fid: "9001", oid: "1" })],
     state({ subscriptions: [subscription("9001", "1"), subscription("9001", "7"), subscription("9001", "8", { isActive: false })] }),
     OPTIONS
   )
-  assert.match(plan.rows[0].warnings.join(" "), /also applies to 1 outlet in SIMS .*OID 7\)/)
+  const created = plan.franchises[0].ops.find((op) => op.kind === "create_assignment")
+  assert.deepEqual(created?.kind === "create_assignment" && [created.scope, created.outletId], ["outlet", "1"])
+  const mapping = plan.franchises[0].ops.find((op) => op.kind === "add_mapping")
+  assert.equal(mapping?.kind === "add_mapping" && mapping.outletId, "1", "outlet 7 is nobody's to assign")
+
+  // An inactive outlet missing from the book does not count.
+  const whole = planBookImport(
+    [row({ fid: "9001", oid: "1" })],
+    state({ subscriptions: [subscription("9001", "1"), subscription("9001", "8", { isActive: false })] }),
+    OPTIONS
+  )
+  const wide = whole.franchises[0].ops.find((op) => op.kind === "create_assignment")
+  assert.equal(wide?.kind === "create_assignment" && wide.scope, "franchise")
 })
 
 test("rows are skipped, never guessed: blank OID, duplicates, unknown franchise or outlet", () => {
@@ -307,6 +374,27 @@ test("rows are skipped, never guessed: blank OID, duplicates, unknown franchise 
   assert.equal(assignment?.kind === "create_assignment" && assignment.scope, "outlet")
 })
 
+test("merchant fids: one merchant is an alias, several are ambiguous and never resolved", () => {
+  const { aliases, ambiguous } = buildFranchiseAliases([
+    { externalId: "9001", fid: "F-12" },
+    { externalId: "9002", fid: "F-34" },
+    { externalId: "9003", fid: "F-34" },
+    { externalId: "9004", fid: "9004" },
+    { externalId: null, fid: "F-56" },
+  ])
+  assert.deepEqual([...aliases], [["F-12", "9001"]])
+  assert.deepEqual([...ambiguous], [["F-34", ["9002", "9003"]]])
+
+  const plan = planBookImport(
+    [row({ fid: "F-34", oid: "1" })],
+    state({ subscriptions: [subscription("9002", "1"), subscription("9003", "1")], franchiseAliases: aliases, ambiguousFids: ambiguous }),
+    OPTIONS
+  )
+  assert.equal(plan.rows[0].status, "error")
+  assert.match(plan.rows[0].errors[0], /FID F-34 is the fid of more than one merchant in SIMS \(9002, 9003\)/)
+  assert.equal(plan.franchises.length, 0, "neither merchant gets the row")
+})
+
 test("a book FID that is the merchant's fid resolves through the alias", () => {
   const plan = planBookImport(
     [row({ fid: "F-12", oid: "1" })],
@@ -317,44 +405,89 @@ test("a book FID that is the merchant's fid resolves through the alias", () => {
   assert.equal(plan.franchises[0].franchiseKey, "9001")
 })
 
-test("outlet flags follow Branch and Status, and staff holds are never lifted", () => {
+test("outlet flags only ever go out of billing; the book never switches an outlet on", () => {
   const rows = [
-    row({ fid: "9001", oid: "1", flags: { ...ACTIVE, billedBy: "reseller", resellerName: "CONTOH RESELLER" } }),
-    row({ fid: "9002", oid: "1", flags: { ...ACTIVE, isActive: false, hold: { kind: "keep" } } }),
-    row({ fid: "9003", oid: "1", flags: { ...ACTIVE, hold: { kind: "set", reason: `${BOOK_HOLD_PREFIX}Freeze Acc/Temp Closed` } } }),
+    row({ fid: "9001", oid: "1", flags: { ...ACTIVE, reseller: "CONTOH RESELLER" } }),
+    row({ fid: "9002", oid: "1", flags: CLOSED }),
+    row({ fid: "9003", oid: "1", flags: { ...ACTIVE, saysActive: false, hold: { kind: "set", reason: `${BOOK_HOLD_PREFIX}Freeze Acc/Temp Closed` } } }),
     row({ fid: "9004", oid: "1" }),
     row({ fid: "9005", oid: "1" }),
     row({ fid: "9006", oid: "1", shipToAddress: "LOT 5, PASAR UJI" }),
+    row({ fid: "9007", oid: "1" }),
+    row({ fid: "9008", oid: "1", flags: CLOSED }),
+    row({ fid: "9009", oid: "1", flags: BLANK }),
+    row({ fid: "9010", oid: "1" }),
   ]
   const plan = planBookImport(
     rows,
     state({
       subscriptions: [
         subscription("9001", "1"),
-        subscription("9002", "1"),
+        subscription("9002", "1", { activitySetBy: "pos" }),
         subscription("9003", "1"),
         subscription("9004", "1", { billingHold: true, holdReason: `${BOOK_HOLD_PREFIX}MIA` }),
         subscription("9005", "1", { billingHold: true, holdReason: "Disputed invoice" }),
         subscription("9006", "1"),
+        subscription("9007", "1", { isActive: false, activitySetBy: "pos" }),
+        subscription("9008", "1", { activitySetBy: "staff" }),
+        subscription("9009", "1", { isActive: false }),
+        subscription("9010", "1", { billedBy: "reseller", resellerName: "OTHER RESELLER" }),
       ],
     }),
     OPTIONS
   )
   const updates = plan.franchises.map((franchise) => franchise.ops.find((op) => op.kind === "update_subscription"))
-  assert.deepEqual(updates[0]?.kind === "update_subscription" && updates[0].changes, { billedBy: "reseller", resellerName: "CONTOH RESELLER" })
-  assert.deepEqual(updates[1]?.kind === "update_subscription" && updates[1].changes, { isActive: false })
-  assert.deepEqual(updates[2]?.kind === "update_subscription" && updates[2].changes, {
-    billingHold: true,
-    holdReason: `${BOOK_HOLD_PREFIX}Freeze Acc/Temp Closed`,
-  })
-  assert.deepEqual(updates[3]?.kind === "update_subscription" && updates[3].changes, { billingHold: false, holdReason: null })
-  assert.equal(updates[4], undefined)
-  assert.match(plan.rows[4].warnings.join(" "), /Disputed invoice/)
-  assert.deepEqual(updates[5]?.kind === "update_subscription" && updates[5].changes, { shipToAddress: "LOT 5, PASAR UJI" })
+  const changes = (index: number) => (updates[index]?.kind === "update_subscription" ? updates[index].changes : undefined)
+  const warnings = (index: number) => plan.rows[index].warnings.join(" ")
 
-  // Reseller-billed and inactive outlets get no price, PIC or profile from the import.
+  // Branch: to a reseller.
+  assert.deepEqual(changes(0), { billedBy: "reseller", resellerName: "CONTOH RESELLER" })
+  // Status CLOSED: off.
+  assert.deepEqual(changes(1), { isActive: false })
+  assert.match(updates[1]?.summary ?? "", /switched off for renewals \(Status CLOSED\)/)
+  // Freeze: on hold with the reason.
+  assert.deepEqual(changes(2), { billingHold: true, holdReason: `${BOOK_HOLD_PREFIX}Freeze Acc/Temp Closed` })
+  // Active in the book never lifts a hold, the import's own included; it is reported.
+  assert.equal(changes(3), undefined)
+  assert.match(warnings(3), /On billing hold in SIMS .*active in the book: lift the hold by hand/)
+  assert.equal(changes(4), undefined)
+  assert.match(warnings(4), /Disputed invoice/)
+  assert.deepEqual(changes(5), { shipToAddress: "LOT 5, PASAR UJI" })
+  // Active in the book, off in SIMS: never switched on, reported.
+  assert.equal(changes(6), undefined)
+  assert.match(warnings(6), /Off in SIMS, active in the book: switch it on by hand if that is right\./)
+  // Staff pinned it on: the book's CLOSED does not switch it off.
+  assert.equal(changes(7), undefined)
+  assert.match(warnings(7), /staff set this outlet on in SIMS, so it was kept on/)
+  // A blank Status changes nothing and claims nothing.
+  assert.equal(changes(8), undefined)
+  assert.deepEqual(plan.rows[8].warnings, [])
+  // Back from a reseller to Slurp is a person's call.
+  assert.equal(changes(9), undefined)
+  assert.match(warnings(9), /billed by reseller OTHER RESELLER; the book's Branch names no reseller/)
+
+  for (const update of updates) {
+    if (update?.kind !== "update_subscription") continue
+    assert.notEqual(update.changes.isActive, true, "never on")
+    assert.ok(!("billingHold" in update.changes) || update.changes.billingHold === true, "never lifts a hold")
+    assert.ok(!("billedBy" in update.changes) || update.changes.billedBy === "reseller", "never back to Slurp")
+  }
+
+  // Reseller-billed and switched-off outlets get no price, PIC or profile from the import.
   assert.deepEqual(kinds(plan.franchises[0].ops), ["update_subscription"])
   assert.deepEqual(kinds(plan.franchises[1].ops), ["update_subscription"])
+})
+
+test("each Status maps to off, hold or nothing", () => {
+  for (const status of ["CLOSED", "SWITCHED SYSTEM", "DISCONTINUED", "MIA"]) {
+    const plan = planBookImport(
+      [row({ fid: "9001", oid: "1", flags: { ...CLOSED, activity: { kind: "off", reason: `Status ${status}` } } })],
+      state({ subscriptions: [subscription("9001", "1")] }),
+      OPTIONS
+    )
+    const update = plan.franchises[0].ops.find((op) => op.kind === "update_subscription")
+    assert.deepEqual(update?.kind === "update_subscription" && update.changes, { isActive: false }, status)
+  }
 })
 
 test("expiry is compared with SIMS and reported, never written", () => {
@@ -471,6 +604,53 @@ test("a PIC slot held by someone else is kept; CCs are added beside it", () => {
   assert.match(plan.rows[0].warnings.join(" "), /Current PIC is already the renewal PIC/)
 })
 
+test("an outlet's PIC never shadows the franchise PIC staff designated", () => {
+  const holder: ContactSnapshot = {
+    id: "402",
+    name: "Franchise PIC",
+    email: "franchise@contoh.test",
+    phones: [],
+    channels: [{ channel: "email", isEnabled: true }],
+    mappings: [{ id: "802", franchiseId: "9001", outletId: null, isRenewalPic: true, isRenewalCc: false }],
+  }
+  const plan = planBookImport(
+    [
+      row({ fid: "9001", oid: "1", people: [person(1, "one@contoh.test")] }),
+      row({ fid: "9001", oid: "2", people: [person(1, "two@contoh.test")] }),
+    ],
+    state({
+      subscriptions: [subscription("9001", "1"), subscription("9001", "2")],
+      contacts: [holder],
+      picHolders: [{ mappingId: "802", contactId: "402", contactName: "Franchise PIC", franchiseId: "9001", outletId: null }],
+    }),
+    OPTIONS
+  )
+  assert.deepEqual(plan.franchises[0].ops.filter((op) => op.kind === "designate" || op.kind === "create_contact"), [])
+  assert.match(plan.rows[0].warnings.join(" "), /Franchise PIC is the renewal PIC for the whole franchise; the book names one@contoh.test/)
+})
+
+test("a contact mapped franchise-wide is not designated for one outlet through that mapping", () => {
+  const wide: ContactSnapshot = {
+    id: "403",
+    name: "Wide Contact",
+    email: "wide@contoh.test",
+    phones: [],
+    channels: [{ channel: "email", isEnabled: true }],
+    mappings: [{ id: "803", franchiseId: "9001", outletId: null, isRenewalPic: false, isRenewalCc: false }],
+  }
+  const plan = planBookImport(
+    [
+      row({ fid: "9001", oid: "1", people: [person(1, "wide@contoh.test")] }),
+      row({ fid: "9001", oid: "2", people: [person(1, "two@contoh.test")] }),
+    ],
+    state({ subscriptions: [subscription("9001", "1"), subscription("9001", "2")], contacts: [wide] }),
+    OPTIONS
+  )
+  const designations = plan.franchises[0].ops.filter((op) => op.kind === "designate")
+  assert.ok(designations.every((op) => op.kind === "designate" && op.mappingId !== "803"), "803 would cover every outlet")
+  assert.match(plan.rows[0].warnings.join(" "), /Wide Contact is mapped to the whole franchise in Contacts/)
+})
+
 test("the same PIC on every outlet is franchise-wide; different PICs are per outlet", () => {
   const shared = planBookImport(
     [row({ fid: "9001", oid: "1" }), row({ fid: "9001", oid: "2" })],
@@ -492,7 +672,7 @@ test("the same PIC on every outlet is franchise-wide; different PICs are per out
   assert.deepEqual(splitMappings.map((op) => op.kind === "add_mapping" && op.outletId), ["1", "2"])
 })
 
-test("billing profiles: disagreeing rows, hand-entered and Bukku profiles are left alone", () => {
+test("billing profiles: the book's own is kept current; manual, Bukku and confirmed ones are only filled", () => {
   const profile = (overrides: Partial<ProfileSnapshot>): ProfileSnapshot => ({
     franchiseId: "9001",
     legalName: "OLD NAME SDN BHD",
@@ -509,6 +689,7 @@ test("billing profiles: disagreeing rows, hand-entered and Bukku profiles are le
     ...overrides,
   })
   const subs = { subscriptions: [subscription("9001", "1"), subscription("9001", "2")] }
+  const writes = (plan: ReturnType<typeof planBookImport>) => plan.franchises[0].ops.filter((op) => op.kind === "write_profile")
 
   const disagree = planBookImport(
     [
@@ -518,22 +699,65 @@ test("billing profiles: disagreeing rows, hand-entered and Bukku profiles are le
     state(subs),
     OPTIONS
   )
-  assert.equal(disagree.franchises[0].ops.filter((op) => op.kind === "write_profile").length, 0)
+  assert.equal(writes(disagree).length, 0)
   assert.match(disagree.rows[0].warnings.join(" "), /disagree on TIN/)
 
   const rows = [row({ fid: "9001", oid: "1" })]
-  const manual = planBookImport(rows, state({ ...subs, profiles: [profile({ source: "manual", matchStatus: "manual" })] }), OPTIONS)
-  assert.equal(manual.franchises[0].ops.filter((op) => op.kind === "write_profile").length, 0)
-  assert.match(manual.rows[0].warnings.join(" "), /entered by hand/)
+  const kept = [
+    { snapshot: profile({ source: "manual", matchStatus: "manual" }), who: /entered by hand/ },
+    { snapshot: profile({ source: "bukku", matchStatus: "confirmed" }), who: /linked to Bukku/ },
+    { snapshot: profile({ matchStatus: "confirmed" }), who: /confirmed by staff/ },
+  ]
+  for (const { snapshot, who } of kept) {
+    const plan = planBookImport(rows, state({ ...subs, profiles: [snapshot] }), OPTIONS)
+    const [write] = writes(plan)
+    assert.equal(write?.kind === "write_profile" && write.mode, "fill")
+    assert.ok(write?.kind === "write_profile" && !("legalName" in write.fields), "the name staff set is kept")
+    assert.deepEqual(write?.kind === "write_profile" && Object.keys(write.fields).sort(), [
+      "postcode",
+      "regNoType",
+      "registrationNo",
+      "state",
+      "street",
+      "tin",
+    ])
+    const warning = plan.rows[0].warnings.join(" ")
+    assert.match(warning, who)
+    assert.match(warning, /SIMS was kept for company name "OLD NAME SDN BHD" \(the book says "CONTOH KOPI SDN BHD"\)/)
+  }
 
-  const bukku = planBookImport(rows, state({ ...subs, profiles: [profile({ source: "bukku", matchStatus: "confirmed" })] }), OPTIONS)
-  assert.equal(bukku.franchises[0].ops.filter((op) => op.kind === "write_profile").length, 0)
-  assert.match(bukku.rows[0].warnings.join(" "), /linked to Bukku/)
+  // Nothing empty to fill: no write, only the report.
+  const full = profile({
+    source: "manual",
+    matchStatus: "manual",
+    registrationNo: "201901000005",
+    tin: "C00000000001",
+    street: "NO 9, JALAN LAIN",
+  })
+  const nothing = planBookImport(rows, state({ ...subs, profiles: [full] }), OPTIONS)
+  assert.equal(writes(nothing).length, 0)
+  assert.match(nothing.rows[0].warnings.join(" "), /TIN "C00000000001" \(the book says "C12345678901"\)/)
 
   const ours = planBookImport(rows, state({ ...subs, profiles: [profile({})] }), OPTIONS)
-  const write = ours.franchises[0].ops.find((op) => op.kind === "write_profile")
-  assert.equal(write?.effect, "update")
-  assert.match(write?.summary ?? "", /company name, registration no, TIN, billing address/)
+  const [update] = writes(ours)
+  assert.equal(update?.effect, "update")
+  assert.equal(update?.kind === "write_profile" && update.mode, "update")
+  assert.match(update?.summary ?? "", /company name, registration no, TIN, billing address/)
+
+  // A blank in the book never clears what the profile holds.
+  const blankTin = planBookImport(
+    [row({ fid: "9001", oid: "1", billing: { ...row({ fid: "x", oid: "x" }).billing, tin: null } })],
+    state({ ...subs, profiles: [profile({ tin: "C11111111111" })] }),
+    OPTIONS
+  )
+  const [blankWrite] = writes(blankTin)
+  assert.ok(blankWrite?.kind === "write_profile" && !("tin" in blankWrite.fields))
+
+  // A new profile carries only the fields the book has.
+  const fresh = planBookImport(rows, state(subs), OPTIONS)
+  const [create] = writes(fresh)
+  assert.equal(create?.kind === "write_profile" && create.mode, "create")
+  assert.ok(create?.kind === "write_profile" && !("sstNo" in create.fields) && !("state" in create.fields))
 })
 
 test("summarizeOutcomes turns a rolled-back franchise's rows into errors", () => {
@@ -561,12 +785,19 @@ test("options: defaults per tier, and choices checked against the catalog", () =
 test("options from the request: digit ids only, known tiers only, approve only when true", () => {
   assert.deepEqual(parseImportOptionsInput({ planByTier: { essential: "11", meal: "" }, defaultPlanId: "12", approvePrices: true }), {
     ok: true,
-    value: { planByTier: { essential: "11" }, defaultPlanId: "12", approvePrices: true },
+    value: { planByTier: { essential: "11" }, defaultPlanId: "12", approvePrices: true, approvedKeys: null },
   })
   assert.deepEqual(parseImportOptionsInput({ approvePrices: "yes" }), {
     ok: true,
-    value: { planByTier: {}, defaultPlanId: null, approvePrices: false },
+    value: { planByTier: {}, defaultPlanId: null, approvePrices: false, approvedKeys: null },
   })
+  const keyed = parseImportOptionsInput({ approvePrices: true, approvedKeys: ["k1", "k2"] })
+  assert.deepEqual(keyed.ok && keyed.value.approvedKeys, ["k1", "k2"])
+  assert.equal(parseImportOptionsInput({ approvedKeys: "k1" }).ok, false)
+  assert.equal(parseImportOptionsInput({ approvedKeys: [1] }).ok, false)
+  assert.equal(parseImportOptionsInput({ approvedKeys: [""] }).ok, false)
+  assert.equal(parseImportOptionsInput({ approvedKeys: ["x".repeat(401)] }).ok, false)
+  assert.equal(parseImportOptionsInput({ approvedKeys: Array.from({ length: 5001 }, (_, index) => `k${index}`) }).ok, false)
   assert.equal(parseImportOptionsInput(null).ok, false)
   assert.equal(parseImportOptionsInput([]).ok, false)
   assert.equal(parseImportOptionsInput({ defaultPlanId: "1 OR 1=1" }).ok, false)
@@ -574,4 +805,78 @@ test("options from the request: digit ids only, known tiers only, approve only w
   assert.equal(parseImportOptionsInput({ planByTier: { gold: "11" } }).ok, false)
   assert.equal(parseImportOptionsInput({ planByTier: { meal: "x" } }).ok, false)
   assert.equal(parseImportOptionsInput({ planByTier: [] }).ok, false)
+})
+
+test("approvals: the dry run lists each price to approve; commit approves only the reviewed keys", () => {
+  const rows = [row({ fid: "9001", oid: "1", priceMinor: 100000 }), row({ fid: "9002", oid: "1", priceMinor: 90000 })]
+  const snapshot = () => state({ subscriptions: [subscription("9001", "1", { outletName: "Contoh Kajang" }), subscription("9002", "1")] })
+
+  const dry = planBookImport(rows, snapshot(), { ...OPTIONS, approvePrices: true })
+  assert.equal(dry.approvals.length, 2)
+  const [first, second] = dry.approvals
+  assert.deepEqual(
+    { ...first, key: undefined },
+    {
+      key: undefined,
+      franchiseId: "9001",
+      outletId: null,
+      outletName: null,
+      planName: "Essential",
+      term: "annually",
+      catalogMinor: 120000,
+      agreedMinor: 100000,
+      variancePercent: -16.7,
+      rows: [rows[0].rowNumber],
+    }
+  )
+  assert.equal(first.key, approvalKey("a".repeat(64), "9001", null, { planId: "11", term: "annually", priceMinor: 100000 }))
+  assert.equal(second.variancePercent, -25)
+
+  // Nothing listed without the box ticked.
+  assert.equal(planBookImport(rows, snapshot(), OPTIONS).approvals.length, 0)
+
+  // Commit with only the first key: the second waits for approval.
+  const commit = planBookImport(rows, snapshot(), { ...OPTIONS, approvePrices: true, approvedKeys: new Set([first.key]) })
+  const approved = commit.franchises.map((franchise) => {
+    const op = franchise.ops.find((entry) => entry.kind === "create_assignment")
+    return op?.kind === "create_assignment" ? op.approve : null
+  })
+  assert.deepEqual(approved, [true, false])
+  assert.match(commit.rows[1].warnings.join(" "), /was not in the approvals you reviewed, so it waits for approval/)
+  assert.equal(commit.counts.assignmentsApproved, 1)
+  assert.equal(commit.counts.assignmentsNeedingApproval, 1)
+
+  // A key from another file approves nothing.
+  const otherFile = planBookImport(rows, snapshot(), {
+    ...OPTIONS,
+    approvePrices: true,
+    fileSha256: "b".repeat(64),
+    approvedKeys: new Set(dry.approvals.map((approval) => approval.key)),
+  })
+  assert.equal(otherFile.counts.assignmentsApproved, 0)
+
+  // Per-outlet approvals name the outlet.
+  const perOutlet = planBookImport(
+    [row({ fid: "9001", oid: "1", priceMinor: 100000 }), row({ fid: "9001", oid: "2", priceMinor: 90000 })],
+    state({ subscriptions: [subscription("9001", "1", { outletName: "Contoh Kajang" }), subscription("9001", "2")] }),
+    { ...OPTIONS, approvePrices: true }
+  )
+  assert.deepEqual(
+    perOutlet.approvals.map((approval) => [approval.outletId, approval.outletName]),
+    [
+      ["1", "Contoh Kajang"],
+      ["2", "Outlet 2"],
+    ]
+  )
+})
+
+test("countSavedRows counts what an interrupted run saved", () => {
+  const counts = countSavedRows([
+    { rowNumber: 3, fid: "9001", oid: "1", outletName: null, status: "create", changes: [], warnings: ["w"], errors: [], expiryMismatch: true },
+    { rowNumber: 4, fid: "9001", oid: "2", outletName: null, status: "unchanged", changes: [], warnings: [], errors: [], expiryMismatch: false },
+    { rowNumber: 5, fid: "9002", oid: "1", outletName: null, status: "error", changes: [], warnings: [], errors: ["e"], expiryMismatch: false },
+  ])
+  assert.equal(counts.rows, 3)
+  assert.equal(counts.franchises, 2)
+  assert.deepEqual([counts.create, counts.update, counts.unchanged, counts.error, counts.warning, counts.expiryMismatches], [1, 0, 1, 1, 1, 1])
 })

@@ -10,7 +10,8 @@
  * can, but with something a person should look at, carries `warnings`.
  *
  * Pure apart from `readBookWorkbook`, which only turns file bytes into cell
- * arrays with the xlsx library. No database, no next/server.
+ * arrays with the xlsx library, within fixed limits. No database, no
+ * next/server.
  */
 
 import * as XLSX from "xlsx"
@@ -26,6 +27,18 @@ export class BookFileError extends Error {}
 
 /** More rows than this is not a renewal book; refuse rather than run for minutes. */
 export const MAX_BOOK_ROWS = 5000
+
+/** The largest file the import accepts. A renewal book is a few hundred kilobytes. */
+export const MAX_BOOK_BYTES = 5 * 1024 * 1024
+
+/** Rows above the header the reader looks through for it. */
+const HEADER_SCAN_ROWS = 20
+
+/** Columns past this are not read; the book has about thirty. */
+const MAX_BOOK_COLUMNS = 200
+
+/** Reading a book that takes longer than this is refused (see `readBookWorkbook`). */
+const MAX_PARSE_MS = 15_000
 
 /** Prefix on every hold reason the import writes, so it can tell its holds from staff ones. */
 export const BOOK_HOLD_PREFIX = "Renewal book: "
@@ -125,14 +138,22 @@ const COLUMN_LABELS: Record<BookColumn, string> = {
   shippingAddress: "Shipping Address",
 }
 
-/** What the Branch and Status columns say about billing the outlet. */
+/**
+ * What the Branch and Status columns say about billing the outlet.
+ *
+ * The import only ever takes an outlet out of billing; it never puts one
+ * back. A book that says active is compared with SIMS and reported, because
+ * its Status lags POS and staff decisions.
+ */
 export type BookFlags = {
-  billedBy: "slurp" | "reseller"
-  resellerName: string | null
-  /** null: the book does not say, so the import leaves `is_active` alone. */
-  isActive: boolean | null
-  /** set: put on hold with this reason. clear: lift a hold the import set. keep: leave alone. */
-  hold: { kind: "set"; reason: string } | { kind: "clear" } | { kind: "keep" }
+  /** The reseller's name when Branch names one. Null never moves an outlet back to Slurp billing. */
+  reseller: string | null
+  /** off: switch the outlet off for renewals, with the book's reason. none: leave it as SIMS has it. */
+  activity: { kind: "off"; reason: string } | { kind: "none" }
+  /** set: put the outlet on billing hold with this reason. none: leave it as SIMS has it. */
+  hold: { kind: "set"; reason: string } | { kind: "none" }
+  /** Status reads as trading (ACTIVE, ALMOST EXPIRY, Account Renewed or blank). Used only to report disagreements. */
+  saysActive: boolean
 }
 
 /** One merchant person from a PIC / Email / Contact Number triple. */
@@ -193,28 +214,66 @@ export type ParsedBook = {
 type Cell = string | number | boolean | null | undefined
 
 /**
- * Read an .xlsx or .csv file into rows of cells.
- *
- * Prefers a sheet called "Main List", the renewal book's working tab, over the
- * first sheet. `raw: true` keeps CSV cells as typed text, so `15/01/2027` is
- * never reinterpreted as an American date, and keeps .xlsx numbers as numbers,
- * so a long registration number is not reformatted to `2.01E+11` on the way in.
+ * A sheet as two parallel grids: each cell's value, and the text the
+ * spreadsheet displays for it. Identifier columns are read from the text, so
+ * a registration number shown as `2.02E+11` is read as damaged, which it is.
  */
-export function readBookWorkbook(bytes: Buffer): unknown[][] {
+export type BookCells = {
+  values: unknown[][]
+  /** Null where only values are known (plain arrays in tests). */
+  text: Array<Array<string | null>> | null
+}
+
+/**
+ * Read an .xlsx or .csv file into rows of cells, within fixed limits, so a
+ * hostile file cannot hold the server:
+ *
+ * - only the first sheet is parsed (`sheets: 0`);
+ * - at most `MAX_BOOK_ROWS` data rows are parsed (`sheetRows`), and a sheet
+ *   that declares more is refused rather than silently cut short;
+ * - columns past `MAX_BOOK_COLUMNS` are not read, whatever range the sheet
+ *   declares;
+ * - a read that takes longer than `MAX_PARSE_MS` is refused. The parser is
+ *   synchronous, so this bounds what is accepted, not how long one read can
+ *   block; the size, row and column limits are what keep that short.
+ *
+ * `raw: true` keeps CSV cells as typed text, so `15/01/2027` is never
+ * reinterpreted as an American date.
+ */
+export function readBookWorkbook(bytes: Buffer): BookCells {
+  if (bytes.length > MAX_BOOK_BYTES) {
+    throw new BookFileError(`The file is over ${MAX_BOOK_BYTES / 1024 / 1024} MB, which is far larger than a renewal book.`)
+  }
+  const rowLimit = MAX_BOOK_ROWS + HEADER_SCAN_ROWS + 1
+  const started = Date.now()
   let workbook: XLSX.WorkBook
   try {
-    workbook = XLSX.read(bytes, { type: "buffer", raw: true, cellDates: false })
+    workbook = XLSX.read(bytes, { type: "buffer", raw: true, cellDates: false, sheets: 0, sheetRows: rowLimit })
   } catch {
     throw new BookFileError("The file could not be read as a spreadsheet.")
   }
-  const name =
-    workbook.SheetNames.find((sheetName) => sheetName.trim().toLowerCase() === "main list") ??
-    workbook.SheetNames[0]
+  const name = workbook.SheetNames[0]
   const sheet = name ? workbook.Sheets[name] : undefined
-  if (!sheet) {
-    throw new BookFileError("The file has no worksheet.")
+  if (!sheet || !sheet["!ref"]) {
+    throw new BookFileError("The first sheet of the file is empty. Put the renewal book on the first sheet.")
   }
-  return XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: true, defval: null, blankrows: false })
+  const declared = XLSX.utils.decode_range(sheet["!fullref"] ?? sheet["!ref"])
+  if (declared.e.r + 1 > rowLimit) {
+    throw new BookFileError(
+      `The first sheet runs to row ${declared.e.r + 1}; the import reads at most ${MAX_BOOK_ROWS} outlets. Delete the empty rows below the book, or split it.`
+    )
+  }
+  const range = XLSX.utils.decode_range(sheet["!ref"])
+  if (range.e.c >= MAX_BOOK_COLUMNS) {
+    range.e.c = MAX_BOOK_COLUMNS - 1
+    sheet["!ref"] = XLSX.utils.encode_range(range)
+  }
+  const values = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: true, defval: null, blankrows: true })
+  const text = XLSX.utils.sheet_to_json<Array<string | null>>(sheet, { header: 1, raw: false, defval: null, blankrows: true })
+  if (Date.now() - started > MAX_PARSE_MS) {
+    throw new BookFileError("The file took too long to read. Save the renewal book again as a plain .xlsx or .csv and retry.")
+  }
+  return { values, text }
 }
 
 /** Lowercase letters and digits only: how headers are compared. */
@@ -320,18 +379,30 @@ export function parseRenewalRange(value: unknown): { start: string; end: string 
 /**
  * The Price cell in minor units.
  *
- * The book writes `1,200.00`; `parseAmountToMinor` rejects the comma, so it
- * and an `RM` prefix are stripped first. Blank is `{ minor: null }` (no
- * price); anything else unreadable, or zero or less, is an error, because a
- * price nobody can read must not become one a merchant is charged.
+ * Accepted: a number cell, or text such as `1234`, `1234.5`, `1234.50` or
+ * `1,234.50` (an optional `RM` in front). A comma is a thousands separator
+ * only, in groups of three; the decimal mark is a dot. Anything else, e.g.
+ * `12,00` or `1.234,50`, is an error rather than a guess, because a
+ * decimal comma read as a thousands one multiplies the price by a hundred.
+ * Blank is `{ minor: null }` (no price); zero or less is an error.
  */
 export function parseBookPrice(value: unknown): { minor: number | null } | { error: string } {
+  if (typeof value === "number") {
+    const minor = Math.round(value * 100)
+    if (!Number.isFinite(value) || minor <= 0 || Math.abs(value * 100 - minor) > 1e-6) {
+      return { error: `Price "${value}" is not a usable amount.` }
+    }
+    return { minor }
+  }
   const text = cellText(value)
   if (!text) {
     return { minor: null }
   }
-  const cleaned = text.replace(/^rm\s*/i, "").replace(/,/g, "").replace(/\s+/g, "")
-  const minor = parseAmountToMinor(cleaned)
+  const amount = text.replace(/^rm\s*/i, "")
+  if (!/^(\d{1,3}(,\d{3})+|\d+)(\.\d{1,2})?$/.test(amount)) {
+    return { error: `Price "${text}" is not an amount like 1,200.00: use a dot for cents and commas only between thousands.` }
+  }
+  const minor = parseAmountToMinor(amount.replace(/,/g, ""))
   if (minor === null || minor <= 0) {
     return { error: `Price "${text}" is not a usable amount.` }
   }
@@ -358,20 +429,20 @@ export function parseLicencePlan(value: unknown): { tier: LicensePlan | null; un
 }
 
 const ACTIVE_STATUSES = new Set(["ACTIVE", "ALMOST EXPIRY", "ACCOUNT RENEWED"])
-const INACTIVE_STATUSES = new Set(["CLOSED", "SWITCHED SYSTEM", "DISCONTINUED"])
+const OFF_STATUSES = new Set(["CLOSED", "SWITCHED SYSTEM", "DISCONTINUED", "MIA"])
 
 /**
- * Branch and Status as billing flags.
+ * Branch and Status as billing flags. The import only takes outlets out of
+ * billing; it never switches one on, lifts a hold or moves one back to Slurp.
  *
  * - Branch with RESELLER: the reseller bills the merchant, so SIMS must not.
  * - Branch PLUS WITHDRAWN, and Status Closed / Switched System /
- *   Discontinued: the merchant has gone. `is_active = 0` takes the outlet out
- *   of every renewal pass for good.
- * - Status Freeze (Freeze Acc/Temp Closed) and MIA: not confirmed gone. A
- *   billing hold with the book's reason keeps the outlet visible and is lifted
- *   by the next import that says active.
- * - Status ACTIVE, ALMOST EXPIRY, Account Renewed or blank: active.
- * - Any other status (e.g. "Others"): the flags are left as they are.
+ *   Discontinued / MIA: switch the outlet off for renewals.
+ * - Status Freeze (Freeze Acc/Temp Closed): a billing hold with the book's
+ *   reason, so the outlet stays in view.
+ * - Status ACTIVE, ALMOST EXPIRY, Account Renewed or blank: no change. The
+ *   planner reports an outlet SIMS has off or on hold.
+ * - Any other status (e.g. "Others"): no change, with a warning.
  */
 export function parseBookFlags(branchValue: unknown, statusValue: unknown): { flags: BookFlags; warning: string | null } {
   const branch = cellText(branchValue).replace(/\s+/g, " ")
@@ -379,29 +450,28 @@ export function parseBookFlags(branchValue: unknown, statusValue: unknown): { fl
   const statusText = cellText(statusValue).replace(/\s+/g, " ")
   const status = statusText.toUpperCase()
 
-  const reseller = branchKey.includes("RESELLER")
   const flags: BookFlags = {
-    billedBy: reseller ? "reseller" : "slurp",
-    resellerName: reseller ? branch : null,
-    isActive: true,
-    hold: { kind: "clear" },
+    reseller: branchKey.includes("RESELLER") ? branch : null,
+    activity: { kind: "none" },
+    hold: { kind: "none" },
+    saysActive: false,
   }
 
   if (branchKey === "PLUS WITHDRAWN") {
-    return { flags: { ...flags, isActive: false, hold: { kind: "keep" } }, warning: null }
+    return { flags: { ...flags, activity: { kind: "off", reason: "Branch PLUS WITHDRAWN" } }, warning: null }
   }
   if (!status || ACTIVE_STATUSES.has(status)) {
-    return { flags, warning: null }
+    return { flags: { ...flags, saysActive: true }, warning: null }
   }
-  if (INACTIVE_STATUSES.has(status)) {
-    return { flags: { ...flags, isActive: false, hold: { kind: "keep" } }, warning: null }
+  if (OFF_STATUSES.has(status)) {
+    return { flags: { ...flags, activity: { kind: "off", reason: `Status ${statusText}` } }, warning: null }
   }
-  if (status.startsWith("FREEZE") || status === "MIA") {
+  if (status.startsWith("FREEZE")) {
     return { flags: { ...flags, hold: { kind: "set", reason: `${BOOK_HOLD_PREFIX}${statusText}` } }, warning: null }
   }
   return {
-    flags: { ...flags, isActive: null, hold: { kind: "keep" } },
-    warning: `Status "${statusText}" is not one the import knows, so the outlet's active and hold flags were left as they are.`,
+    flags,
+    warning: `Status "${statusText}" is not one the import knows, so the outlet was left as SIMS has it.`,
   }
 }
 
@@ -479,6 +549,61 @@ export function isScientificNotation(value: string): boolean {
   return /^\d+(\.\d+)?e[+-]?\d+$/i.test(value)
 }
 
+/** Digits a new-format SSM number or a MyKad number has. */
+const REGISTRATION_DIGITS = 12
+
+/**
+ * An identifier column (registration, old registration, TIN, SST) read as the
+ * spreadsheet displays it, or null with a warning when the spreadsheet has
+ * damaged it. A value shown in exponent form (`2.01E+11`) has lost digits.
+ * A registration number stored as a number with fewer than twelve digits has
+ * lost its leading zeros (a MyKad number born in the 2000s starts with 0).
+ * A damaged value is never written: a wrong SSM on an invoice is worse than
+ * none.
+ */
+export function readIdentifier(
+  label: string,
+  value: unknown,
+  displayed: string | null,
+  options: { expectedDigits?: number } = {}
+): { value: string | null; warning: string | null } {
+  const stored = typeof value === "number"
+  const text = cleanIdentifier(stored ? (displayed ?? cellText(value)) : value)
+  if (!text) {
+    return { value: null, warning: null }
+  }
+  if (isScientificNotation(text)) {
+    return {
+      value: null,
+      warning: `${label} shows as "${text}" in the spreadsheet, so its digits are lost; it was not used. Format the column as text and type it again.`,
+    }
+  }
+  if (stored && options.expectedDigits && /^\d+$/.test(text) && text.length < options.expectedDigits) {
+    return {
+      value: null,
+      warning: `${label} "${text}" was stored as a number with ${text.length} digits, not ${options.expectedDigits}, so its leading zeros are lost; it was not used.`,
+    }
+  }
+  return { value: text, warning: null }
+}
+
+/**
+ * A Contact Number cell as text. A mobile stored as a number has lost its
+ * leading 0 (`123456789`); that cell is not used, with a warning, rather than
+ * repaired by guessing.
+ */
+function phoneCellText(slot: 1 | 2 | 3, value: unknown, displayed: string | null, warnings: string[]): string {
+  if (typeof value !== "number") {
+    return cellText(value)
+  }
+  const text = (displayed ?? cellText(value)).trim()
+  if (isScientificNotation(text) || /^1\d{8,9}$/.test(text)) {
+    warnings.push(`Contact Number ${slot} "${text}" was stored as a number and lost its leading 0, so it was not kept. Format the column as text.`)
+    return ""
+  }
+  return text
+}
+
 /**
  * The type of a new-format registration number: `BRN` for a 12-digit SSM
  * number (year, entity code 01–06, sequence). Anything else is left untyped,
@@ -536,11 +661,12 @@ function readPerson(
   nameValue: unknown,
   emailValue: unknown,
   phoneValue: unknown,
+  phoneDisplayed: string | null,
   warnings: string[]
 ): BookPerson | null {
   const name = personName(nameValue)
   const emailText = cellText(emailValue).toLowerCase()
-  const phones = splitPhoneCell(phoneValue)
+  const phones = splitPhoneCell(phoneCellText(slot, phoneValue, phoneDisplayed, warnings))
 
   for (const number of phones.dropped) {
     warnings.push(`Contact Number ${slot} "${number}" is not a Malaysian mobile, so it was not kept.`)
@@ -578,7 +704,9 @@ function readPerson(
  * a required column, or has no data rows. Blank rows are skipped. Per-row
  * problems never throw; they become the row's errors and warnings.
  */
-export function parseBook(cells: readonly unknown[][]): ParsedBook {
+export function parseBook(input: readonly unknown[][] | BookCells): ParsedBook {
+  const cells: readonly unknown[][] = Array.isArray(input) ? input : (input as BookCells).values
+  const textGrid = Array.isArray(input) ? null : (input as BookCells).text
   const header = locateHeader(cells)
   const missingRequired = REQUIRED_COLUMNS.filter((column) => !header.columns.has(column))
   if (missingRequired.length > 0) {
@@ -603,7 +731,11 @@ export function parseBook(cells: readonly unknown[][]): ParsedBook {
       const position = header.columns.get(column)
       return position === undefined ? null : (raw[position] as Cell)
     }
-    rows.push(parseRow(index + 1, get))
+    const shown = (column: BookColumn): string | null => {
+      const position = header.columns.get(column)
+      return position === undefined ? null : (textGrid?.[index]?.[position] ?? null)
+    }
+    rows.push(parseRow(index + 1, get, shown))
   }
 
   if (rows.length === 0) {
@@ -612,7 +744,11 @@ export function parseBook(cells: readonly unknown[][]): ParsedBook {
   return { headerRow: header.index + 1, missingColumns, rows }
 }
 
-function parseRow(rowNumber: number, get: (column: BookColumn) => Cell): ParsedBookRow {
+function parseRow(
+  rowNumber: number,
+  get: (column: BookColumn) => Cell,
+  shown: (column: BookColumn) => string | null
+): ParsedBookRow {
   const errors: string[] = []
   const warnings: string[] = []
 
@@ -664,21 +800,19 @@ function parseRow(rowNumber: number, get: (column: BookColumn) => Cell): ParsedB
     [3, "pic3", "email3", "contact3"],
   ]
   for (const [slot, nameColumn, emailColumn, phoneColumn] of triples) {
-    const person = readPerson(slot, get(nameColumn), get(emailColumn), get(phoneColumn), warnings)
+    const person = readPerson(slot, get(nameColumn), get(emailColumn), get(phoneColumn), shown(phoneColumn), warnings)
     if (person) people.push(person)
   }
 
-  let registrationNo = cleanIdentifier(get("registrationNo"))
-  if (registrationNo && isScientificNotation(registrationNo)) {
-    warnings.push(`Registration / ID No "${registrationNo}" was turned into a number by the spreadsheet; it was not used.`)
-    registrationNo = null
+  const identifier = (column: BookColumn, options: { expectedDigits?: number } = {}): string | null => {
+    const read = readIdentifier(COLUMN_LABELS[column], get(column), shown(column), options)
+    if (read.warning) warnings.push(read.warning)
+    return read.value
   }
-  let oldRegistrationNo = cleanIdentifier(get("oldRegistrationNo"))
-  if (oldRegistrationNo && isScientificNotation(oldRegistrationNo)) {
-    warnings.push(`Old Registration No "${oldRegistrationNo}" was turned into a number by the spreadsheet; it was not used.`)
-    oldRegistrationNo = null
-  }
-  const tin = cleanIdentifier(get("tin"))?.replace(/\s+/g, "").toUpperCase() ?? null
+  const registrationNo = identifier("registrationNo", { expectedDigits: REGISTRATION_DIGITS })
+  const oldRegistrationNo = identifier("oldRegistrationNo")
+  const tin = identifier("tin")?.replace(/\s+/g, "").toUpperCase() ?? null
+  const sstNo = identifier("sstNo")
   const street = cleanAddress(get("billingAddress"))
   if (street && hasPastedFormText(street)) {
     warnings.push("Billing Address contains pasted form labels (Email:, Name: …), which would print on the invoice.")
@@ -705,7 +839,7 @@ function parseRow(rowNumber: number, get: (column: BookColumn) => Cell): ParsedB
       regNoType: registrationType(registrationNo),
       oldRegistrationNo,
       tin,
-      sstNo: cleanIdentifier(get("sstNo")),
+      sstNo,
       street,
       postcode: parts.postcode,
       state: parts.state,
