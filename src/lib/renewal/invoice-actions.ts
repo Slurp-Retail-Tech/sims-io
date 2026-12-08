@@ -107,7 +107,7 @@ export async function setInvoiceTerm(
   const messages: Record<string, string> = {
     not_payable: "This invoice can no longer be changed.",
     term_unavailable: "That term is not priced for every outlet on this invoice.",
-    yearly_only: "An outlet on this invoice has an agreed price, and agreed prices are offered on the 1-year term only.",
+    agreed_term_only: "An outlet on this invoice has an agreed price for the other term only, and an agreed price is offered only on the terms it covers.",
     requires_approval: "That term produces a price that needs override approval first.",
     no_plan: "A line on this invoice no longer resolves to a plan.",
     payment_in_progress: "A payment is in progress.",

@@ -4,8 +4,9 @@ import test from "node:test"
 import {
   TERM_MONTHS,
   availableTerms,
+  agreedTermRefusal,
+  agreedTerms,
   chooseInvoiceTerm,
-  isYearlyOnly,
   requiresOverrideApproval,
   resolvePlanForOutlet,
   resolvePriceForLine,
@@ -205,29 +206,53 @@ test("a plan with no bi-annual price does not offer six months", () => {
   assert.deepEqual(availableTerms(annualOnly, assignment()), ["annually"])
 })
 
-test("an outlet with an agreed price is offered the yearly term only; a catalog-priced one keeps both", () => {
+test("an agreed price is offered only on the terms it covers; a catalog-priced outlet keeps both", () => {
   // Owner decision, 8 Dec 2026 (rehearsal O2: RM 650 for six months beside RM 600 agreed for a year).
   assert.deepEqual(availableTerms(plan(), assignment()), ["annually", "bi_annually"])
   assert.deepEqual(availableTerms(plan(), null), ["annually", "bi_annually"])
   assert.deepEqual(availableTerms(plan(), assignment({ overridePriceAnnuallyMinor: 60000 })), ["annually"])
-  // Any agreed price makes it yearly-only, a six-month one included.
-  assert.deepEqual(availableTerms(plan(), assignment({ overridePriceBiAnnuallyMinor: 65000 })), ["annually"])
-  assert.deepEqual(availableTerms(plan({ priceBiAnnuallyMinor: null }), assignment({ overridePriceBiAnnuallyMinor: 65000 })), ["annually"])
-  assert.equal(isYearlyOnly(null), false)
-  assert.equal(isYearlyOnly(assignment()), false)
-  assert.equal(isYearlyOnly(assignment({ overridePriceAnnuallyMinor: 60000 })), true)
+  assert.deepEqual(availableTerms(plan(), assignment({ overridePriceBiAnnuallyMinor: 65000 })), ["bi_annually"])
+  assert.deepEqual(
+    availableTerms(plan(), assignment({ overridePriceAnnuallyMinor: 110000, overridePriceBiAnnuallyMinor: 65000 })),
+    ["annually", "bi_annually"]
+  )
+  // A six-month agreed price supplies a term the catalog does not price.
+  assert.deepEqual(availableTerms(plan({ priceBiAnnuallyMinor: null }), assignment({ overridePriceBiAnnuallyMinor: 65000 })), ["bi_annually"])
+
+  assert.deepEqual(agreedTerms(null), [])
+  assert.deepEqual(agreedTerms(assignment()), [])
+  assert.equal(agreedTermRefusal(assignment(), "bi_annually"), null)
+  assert.equal(
+    agreedTermRefusal(assignment({ overridePriceAnnuallyMinor: 60000 }), "bi_annually"),
+    "It has an agreed price for 1 year only, so it is not offered on 6 months."
+  )
+  assert.equal(
+    agreedTermRefusal(assignment({ overridePriceBiAnnuallyMinor: 65000 }), "annually"),
+    "It has an agreed price for 6 months only, so it is not offered on 1 year."
+  )
 })
 
-test("the cycle invoices an agreed price yearly even when the assignment defaults to six months, and says why", () => {
-  const sixMonthDefault = assignment({ id: "77", defaultBillingPlan: "bi_annually", overridePriceAnnuallyMinor: 60000 })
-  const choice = chooseInvoiceTerm(sixMonthDefault, "annually")
-  assert.equal(choice.term, "annually")
-  assert.match(choice.note ?? "", /assignment 77 has an agreed price/)
-  // Never priced on six months, so the yearly override is what bills.
-  const price = resolvePriceForLine({ plan: plan(), assignment: sixMonthDefault, term: choice.term, thresholdPercent: 60 })
-  assert.equal(price.status === "resolved" && price.effectiveMinor, 60000)
+test("the cycle invoices on the default term when the agreed price covers it, else on the term it does cover, and says why", () => {
+  // Yearly agreed price, six-month default: invoiced yearly at the agreed price.
+  const yearlyAgreed = assignment({ id: "77", defaultBillingPlan: "bi_annually", overridePriceAnnuallyMinor: 60000 })
+  const yearly = chooseInvoiceTerm(yearlyAgreed, "annually")
+  assert.equal(yearly.term, "annually")
+  assert.match(yearly.note ?? "", /assignment 77 has an agreed price for 1 year only/)
+  const yearlyPrice = resolvePriceForLine({ plan: plan(), assignment: yearlyAgreed, term: yearly.term, thresholdPercent: 60 })
+  assert.equal(yearlyPrice.status === "resolved" && yearlyPrice.effectiveMinor, 60000)
 
-  // Catalog-priced outlets keep their six-month default; a yearly default needs no note.
+  // Six-month agreed price, yearly default: invoiced on six months at the agreed price, never the catalog year.
+  const sixMonthAgreed = assignment({ id: "78", defaultBillingPlan: "annually", overridePriceBiAnnuallyMinor: 65000 })
+  const sixMonths = chooseInvoiceTerm(sixMonthAgreed, "annually")
+  assert.equal(sixMonths.term, "bi_annually")
+  assert.match(sixMonths.note ?? "", /assignment 78 has an agreed price for 6 months only/)
+  const sixMonthPrice = resolvePriceForLine({ plan: plan(), assignment: sixMonthAgreed, term: sixMonths.term, thresholdPercent: 15 })
+  assert.equal(sixMonthPrice.status === "resolved" && sixMonthPrice.effectiveMinor, 65000)
+
+  // Both terms agreed: the default stands, with no note.
+  const both = assignment({ defaultBillingPlan: "bi_annually", overridePriceAnnuallyMinor: 110000, overridePriceBiAnnuallyMinor: 65000 })
+  assert.deepEqual(chooseInvoiceTerm(both, "annually"), { term: "bi_annually", note: null })
+  // Catalog-priced: the default stands; with no assignment default the module default applies.
   assert.deepEqual(chooseInvoiceTerm(assignment({ defaultBillingPlan: "bi_annually" }), "annually"), { term: "bi_annually", note: null })
   assert.deepEqual(chooseInvoiceTerm(assignment({ overridePriceAnnuallyMinor: 60000 }), "bi_annually"), { term: "annually", note: null })
 })

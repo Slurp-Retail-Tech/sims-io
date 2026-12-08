@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import type { AssignmentRecord, PlanRecord } from "./plan-resolution.ts"
-import { availableTermsForInvoice, repriceInvoiceForTerm, yearlyOnlyLine } from "./term-change.ts"
+import { agreedTermLine, availableTermsForInvoice, repriceInvoiceForTerm } from "./term-change.ts"
 import type { LineContext } from "./term-change.ts"
 
 const plan: PlanRecord = {
@@ -104,33 +104,63 @@ test("an agreed yearly price is honoured on the yearly term, with the adjustment
   assert.equal(result.lines[0].priceSource, "assignment_override")
 })
 
-test("an outlet with an agreed price is yearly-only: no six-month offer, and a switch to six months is refused", () => {
+test("an agreed price is offered only on its terms: switches to the other term are refused", () => {
   // Rehearsal O2: the page offered RM 650 for six months beside RM 600 agreed for a year.
-  const agreed: AssignmentRecord = { ...assignment, overridePriceAnnuallyMinor: 60000, approvalStatus: "approved" }
-  assert.deepEqual(availableTermsForInvoice([line({ assignment: agreed })], "annually"), ["annually"])
+  const yearly: AssignmentRecord = { ...assignment, overridePriceAnnuallyMinor: 60000, approvalStatus: "approved" }
+  assert.deepEqual(availableTermsForInvoice([line({ assignment: yearly })], "annually"), ["annually"])
   assert.deepEqual(
-    repriceInvoiceForTerm({ lines: [line({ assignment: agreed })], term: "bi_annually", taxRatePercent: 0, thresholdPercent: 15 }),
-    { ok: false, reason: "yearly_only", outletId: "3" }
+    repriceInvoiceForTerm({ lines: [line({ assignment: yearly })], term: "bi_annually", taxRatePercent: 0, thresholdPercent: 15 }),
+    { ok: false, reason: "agreed_term_only", outletId: "3" }
   )
-  // A six-month agreed price counts as an agreed price too.
+
+  // Six months only: six months at the agreed price, never the catalog year.
   const sixMonth: AssignmentRecord = { ...assignment, overridePriceBiAnnuallyMinor: 65000 }
-  assert.deepEqual(availableTermsForInvoice([line({ assignment: sixMonth })], "annually"), ["annually"])
+  assert.deepEqual(availableTermsForInvoice([line({ assignment: sixMonth })], "bi_annually"), ["bi_annually"])
+  assert.deepEqual(
+    repriceInvoiceForTerm({ lines: [line({ assignment: sixMonth })], term: "annually", taxRatePercent: 0, thresholdPercent: 15 }),
+    { ok: false, reason: "agreed_term_only", outletId: "3" }
+  )
+  const onSix = repriceInvoiceForTerm({ lines: [line({ assignment: sixMonth })], term: "bi_annually", taxRatePercent: 0, thresholdPercent: 15 })
+  assert.ok(onSix.ok)
+  if (onSix.ok) assert.equal(onSix.lines[0].effectiveMinor, 65000)
+
+  // Both terms agreed: both offered, each at its agreed price.
+  const both: AssignmentRecord = { ...assignment, overridePriceAnnuallyMinor: 110000, overridePriceBiAnnuallyMinor: 65000 }
+  assert.deepEqual(availableTermsForInvoice([line({ assignment: both })], "annually"), ["annually", "bi_annually"])
+  const toSix = repriceInvoiceForTerm({ lines: [line({ assignment: both })], term: "bi_annually", taxRatePercent: 0, thresholdPercent: 15 })
+  assert.ok(toSix.ok)
+  if (toSix.ok) {
+    assert.equal(toSix.lines[0].effectiveMinor, 65000)
+    assert.equal(toSix.lines[0].priceSource, "assignment_override")
+  }
 })
 
-test("a grouped invoice with one agreed-price line is yearly-only for every outlet", () => {
-  const agreed: AssignmentRecord = { ...assignment, id: "11", outletId: "4", scope: "outlet", overridePriceAnnuallyMinor: 100000 }
-  const lines = [line(), line({ itemId: "101", outletId: "4", assignment: agreed }), line({ itemId: "102", outletId: "5" })]
-  assert.deepEqual(availableTermsForInvoice(lines, "annually"), ["annually"])
-  assert.equal(yearlyOnlyLine(lines, "bi_annually")?.outletId, "4")
-  assert.equal(yearlyOnlyLine(lines, "annually"), null)
+test("a grouped invoice is offered the terms every line can be offered at", () => {
+  const yearly: AssignmentRecord = { ...assignment, id: "11", outletId: "4", scope: "outlet", overridePriceAnnuallyMinor: 110000 }
+  const sixMonth: AssignmentRecord = { ...assignment, id: "12", outletId: "5", scope: "outlet", overridePriceBiAnnuallyMinor: 65000 }
+  const catalog = line()
+
+  // Catalog + yearly agreed: yearly only, and a switch to six months names the agreed outlet.
+  const withYearly = [catalog, line({ itemId: "101", outletId: "4", assignment: yearly })]
+  assert.deepEqual(availableTermsForInvoice(withYearly, "annually"), ["annually"])
+  assert.equal(agreedTermLine(withYearly, "bi_annually")?.outletId, "4")
+  assert.equal(agreedTermLine(withYearly, "annually"), null)
   assert.deepEqual(
-    repriceInvoiceForTerm({ lines, term: "bi_annually", taxRatePercent: 0, thresholdPercent: 15 }),
-    { ok: false, reason: "yearly_only", outletId: "4" }
+    repriceInvoiceForTerm({ lines: withYearly, term: "bi_annually", taxRatePercent: 0, thresholdPercent: 15 }),
+    { ok: false, reason: "agreed_term_only", outletId: "4" }
   )
-  // An invoice already on six months still lists it (it is what the document says) and offers 1 year.
-  assert.deepEqual(availableTermsForInvoice(lines, "bi_annually"), ["bi_annually", "annually"])
-  // Without the agreed line both terms come back.
-  assert.deepEqual(availableTermsForInvoice([line(), line({ itemId: "102", outletId: "5" })], "annually"), ["annually", "bi_annually"])
+
+  // Catalog + six-month agreed: six months only.
+  const withSix = [catalog, line({ itemId: "102", outletId: "5", assignment: sixMonth })]
+  assert.deepEqual(availableTermsForInvoice(withSix, "bi_annually"), ["bi_annually"])
+
+  // Yearly agreed + six-month agreed: no common term, so only the current term
+  // is listed (the cycle splits such a group by term; see splitGroupByTerm).
+  const noCommon = [line({ itemId: "101", outletId: "4", assignment: yearly }), line({ itemId: "102", outletId: "5", assignment: sixMonth })]
+  assert.deepEqual(availableTermsForInvoice(noCommon, "annually"), ["annually"])
+
+  // Without agreed lines both terms come back.
+  assert.deepEqual(availableTermsForInvoice([catalog, line({ itemId: "103", outletId: "6" })], "annually"), ["annually", "bi_annually"])
 })
 
 test("tax is applied on the repriced subtotal", () => {

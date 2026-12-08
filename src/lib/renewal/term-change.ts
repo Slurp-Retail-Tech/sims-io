@@ -13,8 +13,9 @@
  *  - A line carrying a one-off cycle override pins the invoice to its current
  *    term. Somebody set that price for that document; silently repricing it
  *    on another term would discard their decision.
- *  - An outlet with an agreed price is yearly-only, so one such line makes the
- *    whole invoice yearly-only, grouped or not (see `isYearlyOnly`).
+ *  - An outlet with an agreed price is offered only the terms its agreed price
+ *    covers, so an invoice is offered only the terms every line can be
+ *    offered at, grouped or not (see `agreedTerms`).
  *  - A repriced line that would need approval blocks the switch. The variance
  *    threshold does not stop applying because the merchant is the one asking.
  *    An agreed price already approved on the assignment does not block: the
@@ -28,7 +29,7 @@ import type { InvoiceTotals } from "./invoice-build.ts"
 import { applyTaxExclusive, sumMinor } from "./money.ts"
 import {
   availableTerms,
-  isYearlyOnly,
+  agreedTermRefusal,
   resolvePriceForLine,
   TERM_MONTHS,
 } from "./plan-resolution.ts"
@@ -74,19 +75,16 @@ export type RepriceResult =
     }
   | {
       ok: false
-      reason: "term_unavailable" | "yearly_only" | "requires_approval" | "no_plan"
+      reason: "term_unavailable" | "agreed_term_only" | "requires_approval" | "no_plan"
       outletId: string | null
     }
 
 /**
- * The first line that keeps this invoice off `term` because it has an agreed
- * price, or null. Only six months is ever refused this way.
+ * The first line that keeps this invoice off `term` because its agreed price
+ * covers other terms only, or null.
  */
-export function yearlyOnlyLine(lines: readonly LineContext[], term: BillingTerm): LineContext | null {
-  if (term !== "bi_annually") {
-    return null
-  }
-  return lines.find((line) => isYearlyOnly(line.assignment)) ?? null
+export function agreedTermLine(lines: readonly LineContext[], term: BillingTerm): LineContext | null {
+  return lines.find((line) => agreedTermRefusal(line.assignment, term) !== null) ?? null
 }
 
 /**
@@ -127,9 +125,9 @@ export function repriceInvoiceForTerm(input: {
   const { lines, term, taxRatePercent, thresholdPercent } = input
   const repriced: RepricedLine[] = []
 
-  const pinned = yearlyOnlyLine(lines, term)
+  const pinned = agreedTermLine(lines, term)
   if (pinned) {
-    return { ok: false, reason: "yearly_only", outletId: pinned.outletId }
+    return { ok: false, reason: "agreed_term_only", outletId: pinned.outletId }
   }
 
   for (const line of lines) {

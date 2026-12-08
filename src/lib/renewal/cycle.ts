@@ -100,8 +100,8 @@ export type CycleOutcome = {
   subscriptionsSkipped: number
   /** Active, in-scope outlets with no expiry date (`missing_valid_until`). */
   subscriptionsMissingExpiry: number
-  /** Outlets invoiced yearly although their assignment defaults to 6 months (agreed price). */
-  termsOverruledToYearly: number
+  /** Outlets invoiced on another term than the default because their agreed price covers only that term. */
+  termsOverruledByAgreedPrice: number
   mode: CycleMode
 }
 
@@ -156,7 +156,7 @@ export async function runRenewalCycle(
     remindersQueued: 0,
     subscriptionsSkipped: 0,
     subscriptionsMissingExpiry: 0,
-    termsOverruledToYearly: 0,
+    termsOverruledByAgreedPrice: 0,
     mode,
   }
 
@@ -524,8 +524,8 @@ async function processFranchise(context: {
       settings,
       block,
       onTermOverruled: (note) => {
-        outcome.termsOverruledToYearly += 1
-        log.info("Invoice term overruled to 1 year", {
+        outcome.termsOverruledByAgreedPrice += 1
+        log.info("Invoice term overruled by the agreed price", {
           franchiseId,
           outletId: subscription.outletId,
           reason: note,
@@ -908,7 +908,7 @@ async function resolveOutletPrice(context: {
     return null
   }
 
-  // An agreed price is yearly-only, whatever the assignment's default says.
+  // An agreed price is offered only on the terms it covers, whatever the default says.
   const { term, note } = chooseInvoiceTerm(assignment, settings.defaultBillingPlan)
   if (note && context.onTermOverruled) {
     context.onTermOverruled(note)

@@ -26,7 +26,7 @@ const bodySchema = z.object({
 const REASONS: Record<string, { status: number; message: string }> = {
   not_payable: { status: 409, message: "This invoice can no longer be changed." },
   term_unavailable: { status: 400, message: "That term is not available for this renewal." },
-  yearly_only: { status: 400, message: "This renewal has an agreed yearly price, so it renews for 1 year only." },
+  agreed_term_only: { status: 400, message: "This renewal has an agreed price for the other term only, so that term is not available." },
   requires_approval: {
     status: 409,
     message: "That term needs a price review before it can be offered. Please contact us.",

@@ -1601,18 +1601,21 @@ ones included; only `cancelled` and `superseded` are left out
 SQL reads too). Drafts stay drafts until someone clicks Issue, but their link,
 reminders and payment work, so excluding them undercounted the funnel.
 
-**Agreed prices are yearly-only.** An outlet whose assignment carries an
-override on either term (an agreed price) is offered and invoiced on 1 year
-only; catalog-priced outlets keep both terms (owner decision, 8 Dec 2026).
-`isYearlyOnly` / `yearlyOnlyRefusal` / `chooseInvoiceTerm` in
-`plan-resolution.ts` carry the rule: `availableTerms` drops six months, so the
-`/renew` term picker and every grouped invoice with one such line are
-yearly-only; `repriceInvoiceForTerm` and `applyTermChange` refuse six months
-with `yearly_only`; manual renewal refuses it per outlet; and the cycle
-invoices yearly even when the assignment defaults to six months, logging why
-("Invoice term overruled to 1 year") and counting `termsOverruledToYearly`.
-The Renewal List projects the same term. Six-month agreed prices stay in the
-data but no longer price anything.
+**Agreed prices set the terms.** An outlet whose assignment carries an
+override (an agreed price) is offered and invoiced only on the term or terms
+that carry one: a yearly-only override renews yearly, a six-month-only one
+renews for six months at that price (never the catalog yearly price), and one
+agreed on both terms keeps both. Catalog-priced outlets keep both terms (owner
+decision, 8 Dec 2026). `agreedTerms` / `agreedTermRefusal` /
+`chooseInvoiceTerm` in `plan-resolution.ts` carry the rule: `availableTerms`
+drops the uncovered term, so the `/renew` term picker offers the terms every
+line can be offered at; `repriceInvoiceForTerm` and `applyTermChange` refuse
+the other term with `agreed_term_only`; manual renewal refuses it per outlet;
+and the cycle invoices on the assignment's default term when the agreed price
+covers it, otherwise on the term it does cover, logging why ("Invoice term
+overruled by the agreed price") and counting `termsOverruledByAgreedPrice`.
+A cycle group whose lines resolve to different terms is split by term
+(`splitGroupByTerm`). The Renewal List projects the same term.
 
 **Amount mismatch recovery.** A gateway payment that does not match the
 invoice marks the session `paid`, leaves the invoice `payment_pending`, and

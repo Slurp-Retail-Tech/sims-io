@@ -40,7 +40,7 @@ import type { RenewalSettings } from "./settings.ts"
 import {
   availableTermsForInvoice,
   repriceInvoiceForTerm,
-  yearlyOnlyLine,
+  agreedTermLine,
 } from "./term-change.ts"
 import type { LineContext } from "./term-change.ts"
 import { todayInAppZone } from "./app-date.ts"
@@ -357,7 +357,7 @@ export type TermChangeOutcome =
       reason:
         | "not_payable"
         | "term_unavailable"
-        | "yearly_only"
+        | "agreed_term_only"
         | "requires_approval"
         | "no_plan"
         | "payment_in_progress"
@@ -391,9 +391,9 @@ export async function applyTermChange(
   if (term === currentTerm) {
     return { ok: false, reason: "unchanged" }
   }
-  const pinned = yearlyOnlyLine(lineContexts, term)
+  const pinned = agreedTermLine(lineContexts, term)
   if (pinned) {
-    return { ok: false, reason: "yearly_only", outletId: pinned.outletId }
+    return { ok: false, reason: "agreed_term_only", outletId: pinned.outletId }
   }
   if (!availableTermsForInvoice(lineContexts, currentTerm).includes(term)) {
     return { ok: false, reason: "term_unavailable" }

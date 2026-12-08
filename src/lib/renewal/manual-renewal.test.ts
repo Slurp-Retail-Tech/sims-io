@@ -74,22 +74,41 @@ test("prices an approved override beyond the threshold", () => {
   assert.equal(priced.line.priceSource, "assignment_override")
 })
 
-test("an outlet with an agreed price is raised on 1 year only; a catalog-priced one keeps six months", () => {
-  const bothTerms = new Map([["p1", { ...plan, priceBiAnnuallyMinor: 65000 }]])
-  const agreed = { ...assignment, overridePriceAnnuallyMinor: 110000 }
-  const sixMonths = priceOutletForTerm({ subscription, assignments: [agreed], plans: bothTerms, term: "bi_annually", thresholdPercent: 15 })
-  assert.deepEqual(sixMonths, { ok: false, reason: "It has an agreed price, which is offered on the 1-year term only." })
-  const yearly = priceOutletForTerm({ subscription, assignments: [agreed], plans: bothTerms, term: "annually", thresholdPercent: 15 })
-  assert.ok(yearly.ok)
-  assert.equal(yearly.line.effectiveAmountMinor, 110000)
+test("an outlet with an agreed price is raised only on the terms it covers; a catalog-priced one keeps both", () => {
+  const bothTerms = new Map([["p1", { ...plan, priceBiAnnuallyMinor: 70000 }]])
+  const price = (assignments: AssignmentRecord[], term: "annually" | "bi_annually", entry = subscription) =>
+    priceOutletForTerm({ subscription: entry, assignments, plans: bothTerms, term, thresholdPercent: 15 })
+
+  // Yearly agreed: 1 year at the agreed price, six months refused.
+  const yearly = { ...assignment, overridePriceAnnuallyMinor: 110000 }
+  assert.deepEqual(price([yearly], "bi_annually"), {
+    ok: false,
+    reason: "It has an agreed price for 1 year only, so it is not offered on 6 months.",
+  })
+  const onYear = price([yearly], "annually")
+  assert.ok(onYear.ok)
+  assert.equal(onYear.line.effectiveAmountMinor, 110000)
+
+  // Six months agreed: six months at the agreed price, never the catalog year.
+  const sixMonth = { ...assignment, overridePriceBiAnnuallyMinor: 65000 }
+  assert.deepEqual(price([sixMonth], "annually"), {
+    ok: false,
+    reason: "It has an agreed price for 6 months only, so it is not offered on 1 year.",
+  })
+  const onSix = price([sixMonth], "bi_annually")
+  assert.ok(onSix.ok)
+  assert.equal(onSix.line.effectiveAmountMinor, 65000)
+
+  // Both agreed: both terms. Catalog-priced: both terms.
+  const both = { ...assignment, overridePriceAnnuallyMinor: 110000, overridePriceBiAnnuallyMinor: 65000 }
+  assert.deepEqual([price([both], "annually").ok, price([both], "bi_annually").ok], [true, true])
+  assert.deepEqual([price([assignment], "annually").ok, price([assignment], "bi_annually").ok], [true, true])
 
   // A grouped document prices every outlet on its term, so one agreed outlet
-  // keeps the whole group off six months; the catalog outlet alone is fine.
-  const outletAgreed = { ...agreed, id: "a2", scope: "outlet" as const, outletId: "24133" }
+  // keeps the whole group off the other term; the catalog outlet alone is fine.
+  const outletAgreed = { ...yearly, id: "a2", scope: "outlet" as const, outletId: "24133" }
   const other = { ...subscription, outletSubscriptionId: "2", outletId: "24133" }
-  const group = [subscription, other].map((entry) =>
-    priceOutletForTerm({ subscription: entry, assignments: [assignment, outletAgreed], plans: bothTerms, term: "bi_annually", thresholdPercent: 15 })
-  )
+  const group = [subscription, other].map((entry) => price([assignment, outletAgreed], "bi_annually", entry))
   assert.deepEqual(group.map((entry) => entry.ok), [true, false])
 })
 

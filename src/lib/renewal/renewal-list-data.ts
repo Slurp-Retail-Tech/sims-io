@@ -223,7 +223,7 @@ export async function loadRenewalList(
           const price = resolvePriceForLine({
             plan,
             assignment: planResolution.assignment,
-            // The term the cycle will invoice on: yearly for an agreed price.
+            // The term the cycle will invoice on: one the agreed price covers.
             term: chooseInvoiceTerm(planResolution.assignment, settings.defaultBillingPlan).term,
             thresholdPercent: settings.overrideVarianceThresholdPct,
           })
