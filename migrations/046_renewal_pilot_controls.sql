@@ -16,12 +16,16 @@
 --    number can never be issued twice. Existing rows keep their PI, QT and
 --    INV values, which are exactly the prefixes in use today.
 --
--- 3. Who switched an outlet off. outlet_subscriptions.inactive_by records
---    whether the POS sync ('pos') or a person ('staff') set is_active = 0.
---    The sync only ever re-activates an outlet it deactivated itself, so a
---    person's decision, or a row written by an import, is never undone by the
---    next sync. NULL while the outlet is active (and on rows deactivated
---    before this migration, which the sync therefore leaves alone).
+-- 3. POS status and is_active, opt-in. renewal_settings.pos_closed_statuses
+--    lists the POS outlet statuses that mean an outlet has closed for good
+--    (JSON array, compared trimmed and case-insensitive). NULL or empty, the
+--    default, means the sync never switches anything off by POS status.
+--    outlet_subscriptions.activity_set_by records who set the current
+--    is_active: the POS sync ('pos') or a person ('staff'). Staff win in both
+--    directions: the sync never changes is_active on a 'staff' row. The sync
+--    switches a 'pos' row back on when POS stops reporting a listed status,
+--    and never switches on a row nobody marked (NULL: every row written
+--    before this migration, or by an import that does not set it).
 --
 -- 4. An audit trail for the staff switches (grouped invoice, billed by,
 --    billing hold, active), in the shape renewal_invoice_events already uses:
@@ -73,11 +77,21 @@ BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM information_schema.COLUMNS
     WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = 'renewal_settings'
+      AND COLUMN_NAME = 'pos_closed_statuses'
+  ) THEN
+    ALTER TABLE renewal_settings
+      ADD COLUMN pos_closed_statuses JSON DEFAULT NULL;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE()
       AND TABLE_NAME = 'outlet_subscriptions'
-      AND COLUMN_NAME = 'inactive_by'
+      AND COLUMN_NAME = 'activity_set_by'
   ) THEN
     ALTER TABLE outlet_subscriptions
-      ADD COLUMN inactive_by ENUM('pos','staff') DEFAULT NULL AFTER is_active;
+      ADD COLUMN activity_set_by ENUM('pos','staff') DEFAULT NULL AFTER is_active;
   END IF;
 END$$
 

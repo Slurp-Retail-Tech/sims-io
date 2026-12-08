@@ -148,3 +148,24 @@ test("refuses a prefix another document type already uses", () => {
     "swapping two prefixes in one save is fine"
   )
 })
+
+test("accepts the POS closed statuses typed with commas or new lines, and blank as none", () => {
+  assert.deepEqual(validateSettingsPatch({ posClosedStatuses: " Permanently closed, terminated\nTERMINATED ," }), {
+    ok: true,
+    patch: { posClosedStatuses: ["Permanently closed", "terminated"] },
+  })
+  assert.deepEqual(validateSettingsPatch({ posClosedStatuses: "" }), { ok: true, patch: { posClosedStatuses: [] } })
+  assert.deepEqual(validateSettingsPatch({ posClosedStatuses: null }), { ok: true, patch: { posClosedStatuses: [] } })
+  assert.deepEqual(validateSettingsPatch({ posClosedStatuses: ["Closed", 0] }), {
+    ok: true,
+    patch: { posClosedStatuses: ["Closed", "0"] },
+  })
+})
+
+test("refuses a POS closed-status list it cannot store", () => {
+  for (const value of [{ a: 1 }, [true], ["x".repeat(61)], Array.from({ length: 21 }, (_, index) => `S${index}`)]) {
+    const result = validateSettingsPatch({ posClosedStatuses: value })
+    assert.equal(result.ok, false, JSON.stringify(value).slice(0, 40))
+    assert.equal(!result.ok && result.errors[0].field, "posClosedStatuses")
+  }
+})

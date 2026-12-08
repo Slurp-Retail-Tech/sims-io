@@ -11,6 +11,11 @@
 import { validateScopeInput } from "./cycle-scope.ts"
 import { isValidNumberPrefix } from "./numbering.ts"
 import type { BillingTerm } from "./plan-resolution.ts"
+import {
+  parsePosClosedStatuses,
+  POS_CLOSED_STATUS_MAX_COUNT,
+  POS_CLOSED_STATUS_MAX_LENGTH,
+} from "./subscription-sync.ts"
 
 export type SettingsPatchInput = {
   reminderOffsets?: unknown
@@ -40,6 +45,7 @@ export type SettingsPatchInput = {
   proformaNumberPrefix?: unknown
   quotationNumberPrefix?: unknown
   taxInvoiceNumberPrefix?: unknown
+  posClosedStatuses?: unknown
 }
 
 export type SettingsPatch = {
@@ -72,6 +78,7 @@ export type SettingsPatch = {
   proformaNumberPrefix?: string
   quotationNumberPrefix?: string
   taxInvoiceNumberPrefix?: string
+  posClosedStatuses?: string[]
 }
 
 /** What the cross-field rules need from the settings as they stand. */
@@ -351,6 +358,11 @@ export function validateSettingsPatch(
     }
   }
 
+  if (input.posClosedStatuses !== undefined) {
+    const value = validatePosClosedStatuses(input.posClosedStatuses, errors)
+    if (value !== undefined) patch.posClosedStatuses = value
+  }
+
   if (errors.length === 0 && current) {
     errors.push(...crossFieldErrors(patch, current))
   }
@@ -359,6 +371,43 @@ export function validateSettingsPatch(
     return { ok: false, errors }
   }
   return { ok: true, patch }
+}
+
+/**
+ * The POS statuses that switch an outlet off for renewals.
+ *
+ * Typed one per line or separated by commas (not spaces: a POS status may be
+ * two words). Blank clears the list, which is the safe default: POS status then
+ * never switches anything off. Compared later trimmed and case-insensitive, so
+ * duplicates that differ only in case are dropped here.
+ */
+export function validatePosClosedStatuses(raw: unknown, errors: FieldError[]): string[] | undefined {
+  const field = "posClosedStatuses"
+  let items: unknown[]
+  if (raw === null) {
+    items = []
+  } else if (typeof raw === "string") {
+    items = raw.split(/[\n,;]+/)
+  } else if (Array.isArray(raw)) {
+    items = raw
+  } else {
+    errors.push({ field, message: "List the statuses, one per line." })
+    return undefined
+  }
+  if (items.some((item) => typeof item !== "string" && typeof item !== "number")) {
+    errors.push({ field, message: "List the statuses, one per line." })
+    return undefined
+  }
+  const statuses = parsePosClosedStatuses(items)
+  if (statuses.some((status) => status.length > POS_CLOSED_STATUS_MAX_LENGTH)) {
+    errors.push({ field, message: `Keep each status under ${POS_CLOSED_STATUS_MAX_LENGTH} characters.` })
+    return undefined
+  }
+  if (statuses.length > POS_CLOSED_STATUS_MAX_COUNT) {
+    errors.push({ field, message: `List ${POS_CLOSED_STATUS_MAX_COUNT} statuses or fewer.` })
+    return undefined
+  }
+  return statuses
 }
 
 /**

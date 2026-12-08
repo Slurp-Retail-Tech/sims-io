@@ -11,7 +11,7 @@ import type { OutletSwitches } from "./billing-switches-rules.ts"
 
 const OUTLET: OutletSwitches = {
   isActive: true,
-  inactiveBy: null,
+  activitySetBy: null,
   billingHold: false,
   holdReason: null,
   billedBy: "slurp",
@@ -30,12 +30,24 @@ function errorFields(input: Record<string, unknown>, current: OutletSwitches = O
   return result.ok ? [] : result.errors.map((error) => error.field)
 }
 
-test("switching an outlet off by hand marks it as staff's, which the POS sync never undoes", () => {
-  assert.deepEqual(next({ isActive: false }), { ...OUTLET, isActive: false, inactiveBy: "staff" })
+test("switching an outlet off by hand marks it as staff's, which the POS sync never changes", () => {
+  assert.deepEqual(next({ isActive: false }), { ...OUTLET, isActive: false, activitySetBy: "staff" })
 })
 
-test("switching it back on clears the marker", () => {
-  assert.deepEqual(next({ isActive: true }, { ...OUTLET, isActive: false, inactiveBy: "pos" }), OUTLET)
+test("switching it back on by hand is staff's too, so POS cannot switch it off again", () => {
+  assert.deepEqual(next({ isActive: true }, { ...OUTLET, isActive: false, activitySetBy: "pos" }), {
+    ...OUTLET,
+    activitySetBy: "staff",
+  })
+})
+
+test("sending the current value pins it as staff's, and records that once", () => {
+  const pinned = next({ isActive: true }, { ...OUTLET, activitySetBy: "pos" })
+  assert.deepEqual(pinned, { ...OUTLET, activitySetBy: "staff" })
+  const events = outletSwitchEvents({ ...OUTLET, activitySetBy: "pos" }, pinned)
+  assert.deepEqual(events.map((event) => event.eventType), ["outlet_active_changed"])
+  assert.equal(describeSwitchEvent("outlet_active_changed", events[0].to, events[0].from), "Kept on for renewals, whatever POS reports")
+  assert.deepEqual(outletSwitchEvents(pinned, next({ isActive: true }, pinned)), [], "pinning again records nothing")
 })
 
 test("a billing hold needs a reason, and lifting it clears the reason", () => {
@@ -67,7 +79,7 @@ test("refuses values of the wrong type", () => {
 })
 
 test("records one event per switch that changed, with before and after", () => {
-  const changed = { ...OUTLET, isActive: false, inactiveBy: "staff" as const, billingHold: true, holdReason: "Disputed" }
+  const changed = { ...OUTLET, isActive: false, activitySetBy: "staff" as const, billingHold: true, holdReason: "Disputed" }
   const events = outletSwitchEvents(OUTLET, changed)
   assert.deepEqual(events.map((event) => event.eventType), ["outlet_active_changed", "billing_hold_changed"])
   assert.deepEqual(events[1], {

@@ -8,18 +8,21 @@
  *  - **Billing hold** (per outlet): SIMS raises nothing for the outlet until
  *    the hold is lifted. A hold needs a reason, so the next person knows why.
  *  - **Active** (per outlet): an inactive outlet is out of the renewal module
- *    entirely. Switching one off by hand records `inactive_by = 'staff'`, which
- *    the POS sync never undoes.
+ *    entirely. Setting it by hand, on or off, records
+ *    `activity_set_by = 'staff'`, and the POS sync never changes it again: a
+ *    person's decision wins over POS status in both directions. Sending the
+ *    current value pins it the same way (e.g. "keep it on" for an outlet POS
+ *    wrongly reports closed).
  *
  * Validation and the before-and-after diff live here, pure, so the rules are
  * unit-tested; `billing-switches.ts` only reads and writes rows.
  */
 
-import type { InactiveBy } from "./subscription-sync.ts"
+import type { ActivitySetBy } from "./subscription-sync.ts"
 
 export type OutletSwitches = {
   isActive: boolean
-  inactiveBy: InactiveBy | null
+  activitySetBy: ActivitySetBy | null
   billingHold: boolean
   holdReason: string | null
   billedBy: "slurp" | "reseller"
@@ -73,9 +76,9 @@ export function validateOutletSwitchPatch(
   if (input.isActive !== undefined) {
     if (typeof input.isActive !== "boolean") {
       errors.push({ field: "isActive", message: "On or off." })
-    } else if (input.isActive !== current.isActive) {
+    } else {
       next.isActive = input.isActive
-      next.inactiveBy = input.isActive ? null : "staff"
+      next.activitySetBy = "staff"
     }
   }
 
@@ -131,11 +134,11 @@ export function validateOutletSwitchPatch(
 /** One audit event per switch that actually changed, with before and after. */
 export function outletSwitchEvents(current: OutletSwitches, next: OutletSwitches): SwitchEvent[] {
   const events: SwitchEvent[] = []
-  if (current.isActive !== next.isActive) {
+  if (current.isActive !== next.isActive || current.activitySetBy !== next.activitySetBy) {
     events.push({
       eventType: "outlet_active_changed",
-      from: { isActive: current.isActive, inactiveBy: current.inactiveBy },
-      to: { isActive: next.isActive, inactiveBy: next.inactiveBy },
+      from: { isActive: current.isActive, activitySetBy: current.activitySetBy },
+      to: { isActive: next.isActive, activitySetBy: next.activitySetBy },
     })
   }
   if (current.billingHold !== next.billingHold || current.holdReason !== next.holdReason) {
@@ -163,9 +166,16 @@ export function groupInvoiceEvent(current: boolean, next: boolean): SwitchEvent 
 }
 
 /** A plain-language line for the history list. */
-export function describeSwitchEvent(eventType: string, to: Record<string, unknown>): string {
+export function describeSwitchEvent(
+  eventType: string,
+  to: Record<string, unknown>,
+  from: Record<string, unknown> = {}
+): string {
   switch (eventType) {
     case "outlet_active_changed":
+      if (from.isActive === to.isActive) {
+        return to.isActive ? "Kept on for renewals, whatever POS reports" : "Kept off for renewals, whatever POS reports"
+      }
       return to.isActive ? "Switched on for renewals" : "Switched off for renewals"
     case "billing_hold_changed":
       return to.billingHold ? `Put on billing hold: ${String(to.holdReason ?? "")}` : "Billing hold lifted"

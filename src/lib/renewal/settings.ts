@@ -14,6 +14,7 @@ import getPool, { type Queryable } from "../db.ts"
 import type { ResultSetHeader, RowDataPacket } from "mysql2/promise"
 
 import { parseScopeFranchiseIds } from "./cycle-scope.ts"
+import { parsePosClosedStatuses } from "./subscription-sync.ts"
 import type { BillingTerm } from "./plan-resolution.ts"
 import type { SettingsPatch } from "./settings-validation.ts"
 
@@ -61,6 +62,12 @@ export type RenewalSettings = {
   proformaNumberPrefix: string
   quotationNumberPrefix: string
   taxInvoiceNumberPrefix: string
+  /**
+   * POS outlet statuses that mean the outlet has closed for good. The sync
+   * switches such outlets off for renewals. Empty (the default) means POS
+   * status never switches anything off.
+   */
+  posClosedStatuses: string[]
   updatedAt: string | null
 }
 
@@ -97,6 +104,7 @@ export const DEFAULT_RENEWAL_SETTINGS: RenewalSettings = {
   proformaNumberPrefix: "PI",
   quotationNumberPrefix: "QT",
   taxInvoiceNumberPrefix: "INV",
+  posClosedStatuses: [],
   updatedAt: null,
 }
 
@@ -128,6 +136,7 @@ type SettingsRow = RowDataPacket & {
   proforma_number_prefix: string
   quotation_number_prefix: string
   tax_invoice_number_prefix: string
+  pos_closed_statuses: unknown
   updated_at: string | null
 }
 
@@ -145,6 +154,7 @@ export async function loadRenewalSettings(
             seller_name, seller_registration_no, seller_address, seller_contact,
             cycle_scope_expiry_from, cycle_scope_franchise_ids,
             proforma_number_prefix, quotation_number_prefix, tax_invoice_number_prefix,
+            pos_closed_statuses,
             updated_at
        FROM renewal_settings WHERE id = 1`
   )
@@ -182,6 +192,7 @@ export async function loadRenewalSettings(
     proformaNumberPrefix: row.proforma_number_prefix,
     quotationNumberPrefix: row.quotation_number_prefix,
     taxInvoiceNumberPrefix: row.tax_invoice_number_prefix,
+    posClosedStatuses: parsePosClosedStatuses(row.pos_closed_statuses),
     updatedAt: row.updated_at,
   }
 }
@@ -231,6 +242,7 @@ export async function saveRenewalSettings(
     ["proformaNumberPrefix", "proforma_number_prefix", (value: string) => value],
     ["quotationNumberPrefix", "quotation_number_prefix", (value: string) => value],
     ["taxInvoiceNumberPrefix", "tax_invoice_number_prefix", (value: string) => value],
+    ["posClosedStatuses", "pos_closed_statuses", (value: string[]) => (value.length ? JSON.stringify(value) : null)],
   ]
 
   for (const [field, column, encode] of columns) {

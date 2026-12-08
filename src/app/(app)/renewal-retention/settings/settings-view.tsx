@@ -50,6 +50,7 @@ type Settings = {
   proformaNumberPrefix: string
   quotationNumberPrefix: string
   taxInvoiceNumberPrefix: string
+  posClosedStatuses: string[]
   updatedAt: string | null
 }
 
@@ -81,6 +82,7 @@ type Draft = {
   proformaNumberPrefix: string
   quotationNumberPrefix: string
   taxInvoiceNumberPrefix: string
+  posClosedStatuses: string
 }
 
 function toDraft(settings: Settings): Draft {
@@ -109,6 +111,7 @@ function toDraft(settings: Settings): Draft {
     proformaNumberPrefix: settings.proformaNumberPrefix,
     quotationNumberPrefix: settings.quotationNumberPrefix,
     taxInvoiceNumberPrefix: settings.taxInvoiceNumberPrefix,
+    posClosedStatuses: settings.posClosedStatuses.join(", "),
   }
 }
 
@@ -232,6 +235,7 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
         proformaNumberPrefix: draft.proformaNumberPrefix,
         quotationNumberPrefix: draft.quotationNumberPrefix,
         taxInvoiceNumberPrefix: draft.taxInvoiceNumberPrefix,
+        posClosedStatuses: draft.posClosedStatuses,
       })
       if (ok) {
         showToast("Settings saved.", "success")
@@ -599,7 +603,7 @@ function PilotScopeCard({
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="text-base">Pilot scope and document numbers</CardTitle>
+        <CardTitle className="text-base">Pilot scope, closed outlets and document numbers</CardTitle>
         <CardDescription className="text-pretty">
           The scope limits which outlets the nightly check invoices, lists in Actions Required and reminds. Invoices
           already raised, payments and New renewal are never limited. Leave both blank to cover every outlet.
@@ -636,6 +640,18 @@ function PilotScopeCard({
         <p className="rounded-md border border-sky-500/30 bg-sky-500/8 px-3 py-2 text-[0.8125rem] text-sky-900 dark:text-sky-100">
           {sentence}
         </p>
+        <SellerField
+          label="POS statuses that mean closed"
+          hint="Fill this only with POS status values that mean the outlet has closed for good, not ones about the licence (an expired or lapsed outlet still has to renew). The nightly sync switches outlets with these statuses off for renewals, and back on when POS stops reporting them. Outlets staff switched on or off by hand are never changed. Separated by commas, any case. Blank: POS status never switches an outlet off."
+          error={fieldErrors.posClosedStatuses}
+        >
+          <Input
+            value={draft.posClosedStatuses}
+            onChange={(event) => setDraft({ ...draft, posClosedStatuses: event.target.value })}
+            placeholder="Permanently closed"
+            disabled={!canManage}
+          />
+        </SellerField>
         <div>
           <div className="text-sm">Document number prefixes</div>
           <p className="text-muted-foreground mb-2 text-xs text-pretty">

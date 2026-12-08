@@ -17,7 +17,8 @@ import {
   validateOutletSwitchPatch,
 } from "./billing-switches-rules.ts"
 import type { OutletSwitches, SwitchEvent, SwitchFieldError } from "./billing-switches-rules.ts"
-import type { InactiveBy } from "./subscription-sync.ts"
+import { isPosStatusClosed, type ActivitySetBy } from "./subscription-sync.ts"
+import { loadRenewalSettings } from "./settings.ts"
 
 export type SwitchOutlet = OutletSwitches & {
   outletId: string
@@ -25,6 +26,8 @@ export type SwitchOutlet = OutletSwitches & {
   validUntilDate: string | null
   /** The outlet status POS last reported, for context beside the switch. */
   posStatus: string | null
+  /** POS reports a status listed as closed in Settings. */
+  posReportsClosed: boolean
 }
 
 export type SwitchHistoryEntry = {
@@ -51,7 +54,7 @@ type OutletRow = RowDataPacket & {
   valid_until_date: string | null
   status: string | null
   is_active: number
-  inactive_by: InactiveBy | null
+  activity_set_by: ActivitySetBy | null
   billing_hold: number
   hold_reason: string | null
   billed_by: "slurp" | "reseller"
@@ -61,7 +64,7 @@ type OutletRow = RowDataPacket & {
 function toSwitches(row: OutletRow): OutletSwitches {
   return {
     isActive: Number(row.is_active) === 1,
-    inactiveBy: row.inactive_by,
+    activitySetBy: row.activity_set_by,
     billingHold: Number(row.billing_hold) === 1,
     holdReason: row.hold_reason,
     billedBy: row.billed_by,
@@ -78,9 +81,9 @@ export async function loadFranchiseSwitches(
   franchiseId: string,
   db: Queryable = getPool()
 ): Promise<FranchiseSwitches | null> {
-  const [[outletRows], [settingRows], [merchantRows], [eventRows]] = await Promise.all([
+  const [[outletRows], [settingRows], [merchantRows], [eventRows], renewalSettings] = await Promise.all([
     db.query<OutletRow[]>(
-      `SELECT outlet_id, outlet_name, valid_until_date, status, is_active, inactive_by,
+      `SELECT outlet_id, outlet_name, valid_until_date, status, is_active, activity_set_by,
               billing_hold, hold_reason, billed_by, reseller_name
          FROM outlet_subscriptions
         WHERE franchise_id = ? AND deleted_at IS NULL
@@ -100,6 +103,7 @@ export async function loadFranchiseSwitches(
         ORDER BY e.id DESC LIMIT 20`,
       [franchiseId]
     ),
+    loadRenewalSettings(db),
   ])
 
   if (outletRows.length === 0) {
@@ -120,6 +124,7 @@ export async function loadFranchiseSwitches(
       outletName: row.outlet_name,
       validUntilDate: row.valid_until_date,
       posStatus: row.status,
+      posReportsClosed: isPosStatusClosed(row.status, renewalSettings.posClosedStatuses),
     })),
     history: (eventRows as Array<Record<string, unknown>>).map((row) => {
       const payload = parsePayload(row.payload_json)
@@ -127,7 +132,7 @@ export async function loadFranchiseSwitches(
         id: String(row.id),
         outletId: (row.outlet_id as string | null) ?? null,
         eventType: String(row.event_type),
-        summary: describeSwitchEvent(String(row.event_type), payload.to ?? {}),
+        summary: describeSwitchEvent(String(row.event_type), payload.to ?? {}, payload.from ?? {}),
         actorName: (row.actor_name as string | null) ?? null,
         createdAt: String(row.created_at),
       }
@@ -182,7 +187,7 @@ export async function updateOutletSwitches(
 ): Promise<SwitchOutcome> {
   return withTransaction(async (connection) => {
     const [rows] = await connection.query<OutletRow[]>(
-      `SELECT outlet_id, outlet_name, valid_until_date, status, is_active, inactive_by,
+      `SELECT outlet_id, outlet_name, valid_until_date, status, is_active, activity_set_by,
               billing_hold, hold_reason, billed_by, reseller_name
          FROM outlet_subscriptions
         WHERE franchise_id = ? AND outlet_id = ? AND deleted_at IS NULL
@@ -211,12 +216,12 @@ export async function updateOutletSwitches(
 
     await connection.query<ResultSetHeader>(
       `UPDATE outlet_subscriptions
-          SET is_active = ?, inactive_by = ?, billing_hold = ?, hold_reason = ?,
+          SET is_active = ?, activity_set_by = ?, billing_hold = ?, hold_reason = ?,
               billed_by = ?, reseller_name = ?
         WHERE franchise_id = ? AND outlet_id = ? AND deleted_at IS NULL`,
       [
         next.isActive ? 1 : 0,
-        next.inactiveBy,
+        next.activitySetBy,
         next.billingHold ? 1 : 0,
         next.holdReason,
         next.billedBy,

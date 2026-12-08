@@ -13,7 +13,6 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { useToast } from "@/components/toast-provider"
-import { isPosStatusInactive } from "@/lib/renewal/subscription-sync"
 
 import { longDate, shortDateTime } from "./ui"
 
@@ -22,8 +21,9 @@ type SwitchOutlet = {
   outletName: string | null
   validUntilDate: string | null
   posStatus: string | null
+  posReportsClosed: boolean
   isActive: boolean
-  inactiveBy: "pos" | "staff" | null
+  activitySetBy: "pos" | "staff" | null
   billingHold: boolean
   holdReason: string | null
   billedBy: "slurp" | "reseller"
@@ -207,7 +207,16 @@ function OutletSwitchesRow({
     setReseller(outlet.billedBy === "reseller")
   }, [outlet])
 
-  const posClosed = isPosStatusInactive(outlet.posStatus)
+  const posClosed = outlet.posReportsClosed
+  const setByStaff = outlet.activitySetBy === "staff"
+  // A pin only matters while the POS sync could still change the outlet.
+  const pinLabel = setByStaff
+    ? null
+    : outlet.isActive && posClosed
+      ? "Keep it on"
+      : !outlet.isActive && outlet.activitySetBy === "pos"
+        ? "Keep it off"
+        : null
   const locked = !canManage || disabled
   const holdDirty = holding !== outlet.billingHold || (holding && holdReason.trim() !== (outlet.holdReason ?? ""))
   const resellerDirty = reseller !== (outlet.billedBy === "reseller") || (reseller && resellerName.trim() !== (outlet.resellerName ?? ""))
@@ -222,28 +231,43 @@ function OutletSwitchesRow({
         </span>
       </div>
 
-      <label className="flex items-start gap-2.5">
-        <Checkbox
-          checked={outlet.isActive}
-          disabled={locked}
-          onCheckedChange={(checked) => void onSave({ isActive: checked === true })}
-          className="mt-0.5"
-        />
-        <span className="flex flex-col">
-          <span>Active for renewals</span>
-          <span className="text-muted-foreground text-xs">
-            {outlet.isActive
-              ? posClosed
-                ? "POS reports this outlet closed; the next sync switches it off."
-                : "Off takes the outlet out of the renewal module. The POS sync will not switch it back on."
-              : outlet.inactiveBy === "pos"
-                ? "Switched off by the POS sync because POS reports it closed. It comes back when POS reopens it."
-                : outlet.inactiveBy === "staff"
-                  ? "Switched off by staff. The POS sync leaves it off."
-                  : "Switched off. The POS sync leaves it off."}
+      <div className="flex flex-col gap-1">
+        <label className="flex items-start gap-2.5">
+          <Checkbox
+            checked={outlet.isActive}
+            disabled={locked}
+            onCheckedChange={(checked) => void onSave({ isActive: checked === true })}
+            className="mt-0.5"
+          />
+          <span className="flex flex-col">
+            <span>Active for renewals</span>
+            <span className="text-muted-foreground text-xs">
+              {setByStaff
+                ? outlet.isActive
+                  ? "Switched on by staff. The POS sync never changes it."
+                  : "Switched off by staff. The POS sync never changes it."
+                : outlet.isActive
+                  ? posClosed
+                    ? "POS reports a status listed as closed in Settings; the next sync switches it off unless you keep it on."
+                    : "Off takes the outlet out of the renewal module. Once set here, the POS sync never changes it."
+                  : outlet.activitySetBy === "pos"
+                    ? "Switched off by the POS sync because POS reports a status listed as closed. It comes back on when POS stops reporting it."
+                    : "Switched off. The POS sync leaves it off."}
+            </span>
           </span>
-        </span>
-      </label>
+        </label>
+        {canManage && pinLabel ? (
+          <Button
+            size="sm"
+            variant="outline"
+            className="ml-7 h-7 self-start px-2 text-xs"
+            disabled={disabled}
+            onClick={() => void onSave({ isActive: outlet.isActive })}
+          >
+            {pinLabel}
+          </Button>
+        ) : null}
+      </div>
 
       <div className="flex flex-wrap items-center gap-2.5">
         <label className="flex items-center gap-2.5">
