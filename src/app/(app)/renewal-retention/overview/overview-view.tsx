@@ -129,7 +129,7 @@ export function OverviewView() {
   const { kpis, funnel } = data
   const monthName = new Date(`${data.today}T00:00:00Z`).toLocaleString("en-GB", { month: "long", timeZone: "UTC" })
   const stages = [
-    { label: "Invoices raised", value: funnel.invoicesRaised, meta: "Proformas live in the invoicing window", tone: "gray" as Tone },
+    { label: "Invoices raised", value: funnel.invoicesRaised, meta: "Proformas created, drafts included (not cancelled or superseded)", tone: "gray" as Tone },
     { label: "Reminded", value: funnel.reminded ?? 0, meta: `${pct(funnel.reminded ?? 0, funnel.invoicesRaised)} sent at least one reminder`, tone: "blue" as Tone },
     { label: "Renewal link opened", value: funnel.linkOpened, meta: `${pct(funnel.linkOpened, funnel.invoicesRaised)} of invoices raised`, tone: "blue" as Tone },
     { label: "Payment initiated", value: funnel.sessionsStarted, meta: "Sessions created at CommercePay", tone: "amber" as Tone },

@@ -330,9 +330,14 @@ export class WorkingState {
     this.aliases = state.franchiseAliases
     this.ambiguousFids = state.ambiguousFids
     for (const subscription of state.subscriptions) {
-      this.subscriptions.set(slotKey(subscription.franchiseId, subscription.outletId), { ...subscription })
+      // One copy serves both lookups, so a flag the plan changes (an outlet
+      // switched off) is seen by `outletsOf` too. With separate objects the
+      // first run still counted a just-closed outlet as billable and chose
+      // outlet scope, and the next run chose franchise scope: not idempotent.
+      const copy = { ...subscription }
+      this.subscriptions.set(slotKey(subscription.franchiseId, subscription.outletId), copy)
       const list = this.subscriptionsByFranchise.get(subscription.franchiseId) ?? []
-      list.push(subscription)
+      list.push(copy)
       this.subscriptionsByFranchise.set(subscription.franchiseId, list)
     }
     this.assignments = state.assignments.map((assignment) => ({ ...assignment }))

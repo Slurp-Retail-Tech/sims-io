@@ -7,7 +7,9 @@ import {
   buildBukkuSheet,
   bukkuDate,
   describeLine,
+  exportFactsFor,
   formatBatchReference,
+  invoicesMissingContactCode,
   previousMonthRange,
 } from "./bukku-export.ts"
 import type { ExportableLine } from "./bukku-export.ts"
@@ -24,6 +26,11 @@ const line: ExportableLine = {
   outletName: "Jalan Tuanku",
   outletId: "22201",
   planName: "Premium Standard",
+  licensePlan: "premium",
+  franchiseName: "Kopitiam Sentral",
+  isGrouped: false,
+  paymentTerm: "NET30",
+  salesAgent: "Aisyah Contoh",
   billingPlan: "annually",
   previousValidUntil: "2026-09-28 00:00:00.000",
   effectiveMinor: 240000,
@@ -46,11 +53,15 @@ test("one row per line in the template's columns, dates as DD/MM/YYYY", () => {
   assert.equal(row["Date (D) *"], "12/09/2026")
   assert.equal(row["Due Date (D) (5)"], "12/09/2026")
   assert.equal(row["Account (10) *"], "5000")
-  assert.equal(row["Item Description *"], "Premium Standard · Jalan Tuanku · 2026-09-28 to 2027-09-28")
+  // The heading the PDF prints, franchise @ outlet.
+  assert.equal(row["Item Description *"], "(RN) KOPITIAM SENTRAL @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)")
   assert.equal(row["Unit Price *"], "2400.00")
   assert.equal(row["Classification Code (16)"], "022")
   assert.equal(row["Field:outlet_id"], "22201")
-  assert.equal(row.Title, "(RN) KOPITIAM SENTRAL SDN BHD @ 1 OUTLET - SLURP! LICENSE RENEWAL (YEARLY)")
+  assert.equal(row.Title, "(RN) KOPITIAM SENTRAL @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)")
+  // From the invoice's snapshot, as printed on its PDF.
+  assert.equal(row["Payment Term (4)"], "NET30")
+  assert.equal(row["Field:sales_agent"], "Aisyah Contoh")
   assert.equal(row.Description, "Paid by CommercePay, ref 2005671137F81FD81D89D8. Proforma PI-2026/09-031.")
 })
 
@@ -66,10 +77,64 @@ test("without a billing profile the customer is matched by company name, with no
 })
 
 test("a grouped invoice is one row per outlet, titled with the outlet count", () => {
-  const rows = buildBukkuRows([line, { ...line, outletId: "22202", outletName: "Bangsar" }], null, codes)
+  const rows = buildBukkuRows(
+    [
+      { ...line, isGrouped: true },
+      { ...line, isGrouped: true, outletId: "22202", outletName: "Bangsar" },
+    ],
+    null,
+    codes
+  )
   assert.equal(rows.length, 2)
-  assert.ok(rows.every((row) => row.Title.includes("@ 2 OUTLETS")))
+  assert.ok(rows.every((row) => row.Title === "(RN) KOPITIAM SENTRAL @ 2 OUTLETS - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)"))
+  // Each row names its own outlet, as each line of the grouped PDF does.
+  assert.deepEqual(rows.map((row) => row["Item Description *"]), [
+    "(RN) KOPITIAM SENTRAL @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)",
+    "(RN) KOPITIAM SENTRAL @ BANGSAR - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)",
+  ])
   assert.deepEqual(rows.map((row) => row["Field:outlet_id"]), ["22201", "22202"])
+})
+
+test("a grouped invoice of one outlet still reads as a group, and mixed plans drop the plan name", () => {
+  const [single] = buildBukkuRows([{ ...line, isGrouped: true }], null, codes)
+  assert.equal(single.Title, "(RN) KOPITIAM SENTRAL @ 1 OUTLET - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)")
+  const mixed = buildBukkuRows([line, { ...line, outletId: "22202", licensePlan: "essential", billingPlan: "annually" }], null, codes)
+  assert.equal(mixed[0].Title, "(RN) KOPITIAM SENTRAL @ 2 OUTLETS - SLURP! LICENSE RENEWAL (YEARLY)")
+})
+
+test("the heading falls back to the legal name when no franchise name is known, and a six-month term reads HALF-YEARLY", () => {
+  const [row] = buildBukkuRows([{ ...line, franchiseName: null, billingPlan: "bi_annually" }], null, codes)
+  assert.equal(row.Title, "(RN) KOPITIAM SENTRAL SDN BHD @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (HALF-YEARLY)")
+})
+
+test("payment term and sales agent come from the invoice's snapshot, live settings only for older invoices", () => {
+  const live = { franchiseName: "Live Brand", paymentTerm: "NET14", salesAgent: " Live Agent " }
+  const snapshot = { franchiseName: "Kopitiam Sentral", paymentTerm: "NET30", salesAgent: null, bankTransferRemarks: null }
+  // A snapshot with no agent stays without one: the document went out without that row.
+  assert.deepEqual(exportFactsFor(snapshot, live), { franchiseName: "Kopitiam Sentral", paymentTerm: "NET30", salesAgent: null })
+  assert.deepEqual(exportFactsFor(null, live), { franchiseName: "Live Brand", paymentTerm: "NET14", salesAgent: "Live Agent" })
+  assert.deepEqual(exportFactsFor(null, { franchiseName: null, paymentTerm: " ", salesAgent: null }), {
+    franchiseName: null,
+    paymentTerm: null,
+    salesAgent: null,
+  })
+
+  const [blank] = buildBukkuRows([{ ...line, paymentTerm: null, salesAgent: null }], null, codes)
+  assert.equal(blank["Payment Term (4)"], "")
+  assert.equal(blank["Field:sales_agent"], "")
+})
+
+test("invoices without a contact code are listed once each for the export screen", () => {
+  const missing = invoicesMissingContactCode([
+    line,
+    { ...line, invoiceNumber: "INV-2026/09-009", bukkuContactCode: null, legalName: null },
+    { ...line, invoiceNumber: "INV-2026/09-009", bukkuContactCode: null, legalName: null, outletId: "22202" },
+    { ...line, invoiceNumber: "INV-2026/09-010", bukkuContactCode: "  ", franchiseId: "10443" },
+  ])
+  assert.deepEqual(missing, [
+    { invoiceNumber: "INV-2026/09-009", franchiseId: "10442", name: "Kopitiam Sentral" },
+    { invoiceNumber: "INV-2026/09-010", franchiseId: "10443", name: "Kopitiam Sentral Sdn Bhd" },
+  ])
 })
 
 test("the sheet is framed as Bukku reads it: comments, the $ column line, data from column two", () => {
@@ -93,10 +158,16 @@ test("bukkuDate reads the date literally", () => {
   assert.equal(bukkuDate(null), "")
 })
 
-test("the description follows the configured format", () => {
+test("the description is the line heading by default, or follows the configured format", () => {
+  assert.equal(describeLine(null, line), "(RN) KOPITIAM SENTRAL @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)")
+  assert.equal(describeLine("  ", line), describeLine(null, line))
   assert.equal(
-    describeLine(null, line),
+    describeLine("{plan} · {outlet} · {period}", line),
     "Premium Standard · Jalan Tuanku · 2026-09-28 to 2027-09-28"
+  )
+  assert.equal(
+    describeLine("{heading} · {period}", line),
+    "(RN) KOPITIAM SENTRAL @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (YEARLY) · 2026-09-28 to 2027-09-28"
   )
   assert.equal(describeLine("{outlet} ({oid}) {term}", line), "Jalan Tuanku (22201) 1 year")
   // Unknown placeholders stay visible rather than vanishing.
@@ -104,7 +175,7 @@ test("the description follows the configured format", () => {
 })
 
 test("a six-month line spans six months from the previous expiry", () => {
-  assert.match(describeLine(null, { ...line, billingPlan: "bi_annually" }), /2026-09-28 to 2027-03-28$/)
+  assert.match(describeLine("{period}", { ...line, billingPlan: "bi_annually" }), /2026-09-28 to 2027-03-28$/)
 })
 
 test("an offline payment is noted as a bank transfer, with its bank reference", () => {

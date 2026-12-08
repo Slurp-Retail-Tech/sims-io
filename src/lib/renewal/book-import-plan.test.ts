@@ -350,6 +350,57 @@ test("a billable SIMS outlet missing from the book keeps prices and PICs per out
   assert.equal(wide?.kind === "create_assignment" && wide.scope, "franchise")
 })
 
+test("a Closed outlet the import switches off plans the same scope as one already off, so a re-run creates nothing", () => {
+  // Rehearsal B1: outlet 1 active, outlet 2 Closed in the book but still on
+  // in SIMS. Run 1 switched outlet 2 off yet still counted it as a billable
+  // outlet missing from the book, so it priced outlet 1 on its own; run 2
+  // saw outlet 2 off and added a franchise assignment beside it.
+  const rows = [
+    row({ fid: "9010", oid: "1", priceMinor: 100000 }),
+    row({ fid: "9010", oid: "2", flags: CLOSED, priceMinor: null }),
+  ]
+  const scopes = (plan: ReturnType<typeof planBookImport>) =>
+    plan.franchises[0].ops.flatMap((op) =>
+      op.kind === "create_assignment" || op.kind === "add_mapping" ? [[op.kind, op.outletId]] : []
+    )
+
+  const fresh = planBookImport(rows, state({ subscriptions: [subscription("9010", "1"), subscription("9010", "2")] }), OPTIONS)
+  assert.ok(kinds(fresh.franchises[0].ops).includes("update_subscription"), "run 1 switches outlet 2 off")
+
+  const switchedOff = subscription("9010", "2", { isActive: false, activitySetBy: "staff" })
+  const alreadyOff = planBookImport(rows, state({ subscriptions: [subscription("9010", "1"), switchedOff] }), OPTIONS)
+  assert.deepEqual(scopes(fresh), scopes(alreadyOff), "same book, same assignments and PIC scope")
+  assert.deepEqual(scopes(fresh), [
+    ["create_assignment", null],
+    ["add_mapping", null],
+  ])
+
+  // Re-run against what run 1 saved: the assignment exists, outlet 2 is off.
+  const created = fresh.franchises[0].ops.find((op) => op.kind === "create_assignment")
+  assert.ok(created?.kind === "create_assignment")
+  const rerun = planBookImport(
+    rows,
+    state({
+      subscriptions: [subscription("9010", "1"), switchedOff],
+      assignments: [
+        assignment({
+          id: "501",
+          franchiseId: "9010",
+          scope: created.scope,
+          outletId: created.outletId,
+          overrideAnnuallyMinor: created.overrideAnnuallyMinor,
+          approvalStatus: created.needsApproval ? "pending" : "not_required",
+          overrideReason: created.overrideReason,
+        }),
+      ],
+    }),
+    OPTIONS
+  )
+  const pricing = rerun.franchises[0].ops.filter((op) => op.kind === "create_assignment" || op.kind === "deactivate_assignment")
+  assert.deepEqual(pricing, [], "a second run of the same book plans no assignment")
+  assert.equal(rerun.counts.assignmentsCreated, 0)
+})
+
 test("rows are skipped, never guessed: blank OID, duplicates, unknown franchise or outlet", () => {
   const rows = [
     row({ fid: "9001", oid: "", errors: ["OID is blank, so the row cannot be matched to an outlet."] }),

@@ -10,11 +10,16 @@
  *
  * The customer is matched in Bukku by Contact Code, from the franchise's
  * billing profile, and by Legal Name when there is no code. The account, tax
- * and classification codes come from Renewal Settings.
+ * and classification codes come from Renewal Settings. The Title and Item
+ * Description use the heading the PDF prints, and Payment Term and the sales
+ * agent come from the invoice's own snapshot, so the export says what the
+ * merchant's document said.
  *
  * Pure and runtime-free so the shaping is unit-tested.
  */
 
+import { buildDocTitle } from "./document-content.ts"
+import type { DocumentMetaSnapshot } from "./document-meta.ts"
 import { addMonths } from "./invoice-build.ts"
 import { formatMinorAsDecimalString } from "./money.ts"
 
@@ -30,13 +35,23 @@ export type ExportableLine = {
   centralId: string | null
   paidAt: string | null
   companyName: string | null
-  /** From the billing profile snapshotted on the invoice. */
+  /** The billing profile's Bukku contact code, else the one snapshotted on the invoice. */
   bukkuContactCode: string | null
   legalName: string | null
   franchiseId: string
   outletName: string | null
   outletId: string
   planName: string | null
+  /** The line's licence plan (essential, premium, ...), which the PDF heading names. */
+  licensePlan?: string | null
+  /** The franchise's brand name the heading prints; see `exportFactsFor`. */
+  franchiseName?: string | null
+  /** Whether the invoice was raised as a grouped invoice. */
+  isGrouped?: boolean
+  /** The payment term the document carried, e.g. NET30; see `exportFactsFor`. */
+  paymentTerm?: string | null
+  /** The sales agent the document named; see `exportFactsFor`. */
+  salesAgent?: string | null
   billingPlan: "annually" | "bi_annually"
   previousValidUntil: string | null
   effectiveMinor: number
@@ -87,7 +102,59 @@ export type BukkuCodes = {
 
 const TERM_MONTHS = { annually: 12, bi_annually: 6 } as const
 
-/** `{plan} · {outlet} · {period}` with the configured format. */
+/** The heading facts the export prints for one invoice. */
+export type ExportFacts = Pick<DocumentMetaSnapshot, "franchiseName" | "paymentTerm" | "salesAgent">
+
+/**
+ * The invoice's own snapshot when it has one, as the PDF does; the live
+ * values only for invoices raised before snapshots existed. A snapshot with
+ * an empty field stays empty: the document went out without that row.
+ */
+export function exportFactsFor(snapshot: DocumentMetaSnapshot | null, live: ExportFacts): ExportFacts {
+  if (snapshot) {
+    return { franchiseName: snapshot.franchiseName, paymentTerm: snapshot.paymentTerm, salesAgent: snapshot.salesAgent }
+  }
+  const clean = (value: string | null) => value?.trim() || null
+  return { franchiseName: clean(live.franchiseName), paymentTerm: clean(live.paymentTerm), salesAgent: clean(live.salesAgent) }
+}
+
+/**
+ * The PDF heading for one outlet's line:
+ * `(RN) KOPI CONTOH @ JALAN TUANKU - SLURP! PREMIUM LICENSE RENEWAL (YEARLY)`.
+ */
+export function lineHeading(line: ExportableLine): string {
+  return buildDocTitle({
+    franchiseName: line.franchiseName ?? null,
+    billTo: null,
+    companyName: line.legalName ?? line.companyName,
+    franchiseId: line.franchiseId,
+    isGrouped: false,
+    outletCount: 1,
+    term: line.billingPlan,
+    lines: [{ outletId: line.outletId, outletName: line.outletName, licensePlan: line.licensePlan ?? null }],
+  })
+}
+
+/** The PDF heading for the whole invoice: one outlet by name, several as `@ 3 OUTLETS`. */
+export function invoiceHeading(lines: readonly ExportableLine[]): string {
+  const first = lines[0]
+  return buildDocTitle({
+    franchiseName: first.franchiseName ?? null,
+    billTo: null,
+    companyName: first.legalName ?? first.companyName,
+    franchiseId: first.franchiseId,
+    isGrouped: Boolean(first.isGrouped) || lines.length > 1,
+    outletCount: lines.length,
+    term: first.billingPlan,
+    lines: lines.map((line) => ({ outletId: line.outletId, outletName: line.outletName, licensePlan: line.licensePlan ?? null })),
+  })
+}
+
+/**
+ * The Item Description: the line's PDF heading by default, or the format set
+ * in Renewal Settings, composed from {heading}, {plan}, {outlet}, {period},
+ * {oid} and {term}.
+ */
 export function describeLine(format: string | null, line: ExportableLine): string {
   const start = line.previousValidUntil?.slice(0, 10) ?? null
   const period = start
@@ -99,8 +166,9 @@ export function describeLine(format: string | null, line: ExportableLine): strin
     period,
     oid: line.outletId,
     term: line.billingPlan === "annually" ? "1 year" : "6 months",
+    heading: lineHeading(line),
   }
-  const template = format?.trim() || "{plan} · {outlet} · {period}"
+  const template = format?.trim() || "{heading}"
   return template.replace(/\{([a-zA-Z]+)\}/g, (match, name: string) =>
     name in values ? values[name] : match
   )
@@ -124,14 +192,13 @@ export function buildBukkuRows(
   descriptionFormat: string | null,
   codes: BukkuCodes
 ): BukkuRow[] {
-  const outletsPerInvoice = new Map<string, number>()
+  const linesPerInvoice = new Map<string, ExportableLine[]>()
   for (const line of lines) {
-    outletsPerInvoice.set(line.invoiceNumber, (outletsPerInvoice.get(line.invoiceNumber) ?? 0) + 1)
+    linesPerInvoice.set(line.invoiceNumber, [...(linesPerInvoice.get(line.invoiceNumber) ?? []), line])
   }
 
   return lines.map((line) => {
     const name = line.legalName ?? line.companyName ?? `Franchise ${line.franchiseId}`
-    const outlets = outletsPerInvoice.get(line.invoiceNumber) ?? 1
     const date = bukkuDate(line.paidAt)
     return {
       "Contact Code (1)": line.bukkuContactCode ?? "",
@@ -141,13 +208,13 @@ export function buildBukkuRows(
       // one, the proforma number traces the invoice to SIMS.
       "Reference No.": line.poNumber?.trim() || line.proformaNumber,
       "Date (D) *": date,
-      "Payment Term (4)": "",
+      "Payment Term (4)": line.paymentTerm?.trim() ?? "",
       // Already paid, so due on the day it was issued.
       "Due Date (D) (5)": date,
       "Currency (6)": "MYR",
       "Rate (7)": "",
       "Tags (8)": "",
-      Title: `(RN) ${name.toUpperCase()} @ ${outlets} ${outlets === 1 ? "OUTLET" : "OUTLETS"} - SLURP! LICENSE RENEWAL (${line.billingPlan === "annually" ? "YEARLY" : "BI-ANNUAL"})`,
+      Title: invoiceHeading(linesPerInvoice.get(line.invoiceNumber) ?? [line]),
       Description: paymentNote(line),
       "Product (9)": "",
       "Account (10) *": codes.accountCode ?? "",
@@ -160,10 +227,30 @@ export function buildBukkuRows(
       // Bukku works the tax out from its own code; at 0% there is none to name.
       "Tax (15)": line.taxRatePercent > 0 ? (codes.taxCode ?? "") : "",
       "Classification Code (16)": codes.classificationCode ?? "",
-      "Field:sales_agent": "",
+      "Field:sales_agent": line.salesAgent?.trim() ?? "",
       "Field:outlet_id": line.outletId,
     }
   })
+}
+
+export type MissingContactCode = { invoiceNumber: string; franchiseId: string; name: string }
+
+/**
+ * Invoices whose franchise has no Bukku contact code, once each. Bukku then
+ * matches the customer by Legal Name alone, so the export screen lists them
+ * for finance to check or to add the code to the billing profile first.
+ */
+export function invoicesMissingContactCode(lines: readonly ExportableLine[]): MissingContactCode[] {
+  const missing = new Map<string, MissingContactCode>()
+  for (const line of lines) {
+    if (line.bukkuContactCode?.trim() || missing.has(line.invoiceNumber)) continue
+    missing.set(line.invoiceNumber, {
+      invoiceNumber: line.invoiceNumber,
+      franchiseId: line.franchiseId,
+      name: line.legalName ?? line.companyName ?? `Franchise ${line.franchiseId}`,
+    })
+  }
+  return [...missing.values()]
 }
 
 /**

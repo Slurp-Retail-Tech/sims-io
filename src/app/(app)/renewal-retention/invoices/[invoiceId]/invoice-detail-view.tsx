@@ -35,6 +35,7 @@ import { useToast } from "@/components/toast-provider"
 import { addressLines, registrationLine } from "@/lib/renewal/document-content"
 import { INVOICE_STATUS_HELP } from "@/lib/renewal/help-text"
 import { nonRenewalLabel } from "@/lib/renewal/non-renewal"
+import { offlinePaymentRefusal } from "@/lib/renewal/offline-payment-rules"
 import type { BillToDetails } from "@/lib/renewal/document-content"
 import { cn } from "@/lib/utils"
 
@@ -527,7 +528,8 @@ export function InvoiceDetailView({
   const renewalLink = invoice.renewalToken ? `/renew/${invoice.renewalToken}` : null
   const isPaid = invoice.status === "paid"
   const documentName = invoice.issuedAs === "quotation" ? "Quotation" : "Proforma"
-  const canMarkPaid = canManage && invoice.documentType === "proforma" && !["paid", "cancelled", "superseded"].includes(invoice.status)
+  // payment_pending included: it is how a gateway amount mismatch is settled.
+  const canMarkPaid = canManage && offlinePaymentRefusal(invoice) === null
   const postPaymentIncomplete =
     isPaid &&
     invoice.documentType === "proforma" &&

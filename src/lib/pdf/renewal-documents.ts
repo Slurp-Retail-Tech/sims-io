@@ -183,6 +183,7 @@ export async function renderRenewalDocument(document: RenewalDocument): Promise<
   // Beside the online block, not instead of it: online payment is live, and a
   // merchant who still transfers needs the account to transfer to.
   if (content.remarksLines.length > 0) {
+    writer.ensureSpace(sectionLeadHeight(writer, content.remarksLines, SIZE.body, SIZE.body * 1.5))
     writer.rule()
     writer.moveDown(10)
     sectionLabel(writer, "REMARKS")
@@ -197,6 +198,7 @@ export async function renderRenewalDocument(document: RenewalDocument): Promise<
   }
 
   // --- Terms & conditions -------------------------------------------------------
+  writer.ensureSpace(sectionLeadHeight(writer, content.termsLines, SIZE.small, SIZE.small * 1.45))
   writer.rule()
   writer.moveDown(10)
   sectionLabel(writer, "TERMS & CONDITIONS")
@@ -222,6 +224,30 @@ async function embedLogo(doc: PDFDocument, bytes: Uint8Array | null | undefined)
     // A logo that will not decode must not cost the merchant their document.
     return null
   }
+}
+
+/** Rule, gap and label above a section's text, as drawn below. */
+const SECTION_HEAD_HEIGHT = 0.75 + 4 + 10 + SIZE.label * 1.9
+
+/**
+ * Height of a section's head plus its first two printed lines. Reserved
+ * before the rule, so a heading such as TERMS & CONDITIONS never sits alone
+ * at the foot of a page with its text overleaf (rehearsal B3).
+ */
+export function sectionLeadHeight(
+  writer: PdfWriter,
+  paragraphs: readonly string[],
+  size: number,
+  lineHeight: number,
+  keepLines = 2
+): number {
+  const width = writer.right - writer.left
+  let lines = 0
+  for (const paragraph of paragraphs) {
+    if (lines >= keepLines) break
+    lines += wrapText(paragraph, writer.fonts.regular, size, width).length
+  }
+  return SECTION_HEAD_HEIGHT + Math.min(lines, keepLines) * lineHeight
 }
 
 /** Small uppercase grey label, as the page sets "BILL TO" and the column heads. */

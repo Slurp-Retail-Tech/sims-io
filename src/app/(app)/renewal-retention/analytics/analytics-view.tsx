@@ -153,7 +153,7 @@ export function AnalyticsView() {
       title: "Link engagement",
       description: "The renewal link open is the only engagement signal; message opens are not tracked. Reminders count once Respond.io dispatch is switched on.",
       metrics: [
-        { label: "Invoices raised", definition: "Proformas live in the cohort", value: String(engagement.invoicesRaised) },
+        { label: "Invoices raised", definition: "Proformas created in the cohort, drafts included; cancelled and superseded ones are left out", value: String(engagement.invoicesRaised) },
         { label: "Reminded", definition: "Invoices with at least one reminder sent ÷ invoices raised", value: `${engagement.reminded ?? 0} · ${pct(engagement.remindedRate ?? null)}` },
         { label: "Messages failed", definition: "Messages that gave up after three attempts; each is in Actions Required", value: String(engagement.messagesFailed ?? 0), href: queue },
         { label: "Link open rate", definition: "Invoices with a recorded open ÷ invoices raised", value: pct(engagement.openRate) },

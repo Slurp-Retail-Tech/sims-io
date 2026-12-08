@@ -13,12 +13,14 @@ import type { ResultSetHeader, RowDataPacket } from "mysql2/promise"
 import { enqueueJobRun } from "../job-runner.ts"
 import { RENEWAL_DISPATCH_JOB_TYPE } from "../job-types.ts"
 import { createLogger } from "../logger.ts"
+import { resolveActionsForInvoice } from "./actions-required.ts"
 import { requeueLatestDispatch } from "./dispatches.ts"
 import { todayInAppZone } from "./app-date.ts"
 import { ensureInvoicePdf } from "./invoice-pdf.ts"
 import { getInvoiceById, minorToDecimal, recordEvent, setInvoiceStatus } from "./invoices.ts"
 import type { InvoiceRecord, IssuedAs } from "./invoices.ts"
 import { allocateInvoiceNumber } from "./numbering.ts"
+import { ACTIONS_SETTLED_BY_OFFLINE_PAYMENT, offlinePaymentRefusal } from "./offline-payment-rules.ts"
 import { applyTaxExclusive, sumMinor } from "./money.ts"
 import { confirmPayment, enqueuePostPayment } from "./payment-confirmation.ts"
 import { findLiveSession, supersedeOpenSessions } from "./payment-sessions.ts"
@@ -283,6 +285,11 @@ export async function issueInvoice(
  * cheque. The reference is the audit trail, so it is required. Settles the
  * invoice through the same path as the callback, so the extension, tax
  * invoice, documents, POS push and payer email all follow.
+ *
+ * Also the recovery for a gateway payment that did not match the invoice:
+ * that leaves the invoice `payment_pending` with its session closed, and
+ * staff record it here with the gateway reference (see
+ * `offline-payment-rules.ts`). The mismatch entry closes once it is paid.
  */
 export async function markPaidOffline(
   invoiceId: string,
@@ -294,14 +301,9 @@ export async function markPaidOffline(
   if (!loaded) {
     return { ok: false, status: 404, message: "Invoice not found." }
   }
-  if (loaded.invoice.status === "paid") {
-    return { ok: false, status: 409, message: "This invoice is already paid." }
-  }
-  if (loaded.invoice.status === "cancelled" || loaded.invoice.status === "superseded") {
-    return { ok: false, status: 409, message: "This invoice is closed." }
-  }
-  if (loaded.invoice.documentType !== "proforma") {
-    return { ok: false, status: 409, message: "Only a proforma can be marked paid." }
+  const refusal = offlinePaymentRefusal(loaded.invoice)
+  if (refusal) {
+    return { ok: false, ...refusal }
   }
   const reference = input.reference.trim()
   if (!reference) {
@@ -335,6 +337,7 @@ export async function markPaidOffline(
   if (!outcome.ok) {
     return { ok: false, status: outcome.status, message: outcome.message }
   }
+  await resolveActionsForInvoice(invoiceId, ACTIONS_SETTLED_BY_OFFLINE_PAYMENT, db)
   return { ok: true }
 }
 

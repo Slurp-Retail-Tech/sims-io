@@ -2,14 +2,17 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import {
+  NOT_RAISED_STATUSES,
   engagementMetrics,
   hoursBetween,
+  isRaisedInvoice,
   median,
   monthlyBars,
   nonRenewalMetrics,
   operationsMetrics,
   percent,
   pricingMetrics,
+  notRaisedStatusSql,
   renewalMetrics,
 } from "./metrics.ts"
 import type { CohortOutlet, InvoiceFact } from "./metrics.ts"
@@ -82,14 +85,14 @@ test("term mix and grouped share come from invoices", () => {
       invoice({ billingPlanSelected: "annually", isGrouped: true }),
       invoice({ billingPlanSelected: "bi_annually" }),
       invoice({ status: "sent", billingPlanSelected: "annually" }),
-      invoice({ status: "cancelled", isGrouped: true }), // not live
+      invoice({ status: "cancelled", isGrouped: true }), // not raised
     ]
   )
   assert.deepEqual(metrics.termMix, { annually: 1, biAnnually: 1 })
   assert.equal(metrics.groupedShare, 33.3)
 })
 
-test("engagement counts opens against live invoices only", () => {
+test("engagement counts opens against raised invoices only", () => {
   const metrics = engagementMetrics([
     invoice({ status: "sent", openCount: 0, firstOpenedAt: null }),
     invoice({ status: "sent", openCount: 3 }),
@@ -103,6 +106,31 @@ test("engagement counts opens against live invoices only", () => {
   assert.equal(metrics.paidAfterOpen, 1)
   assert.equal(metrics.linkToPaymentRate, 50)
   assert.equal(metrics.medianHoursToFirstOpen, 31.2)
+})
+
+test("a proforma counts as raised once it exists, drafts and lapsed included; cancelled and superseded do not", () => {
+  // Rehearsal B4: cycle proformas stay draft until someone clicks Issue, yet
+  // their link, reminders and payment all work, so they count.
+  assert.deepEqual(
+    ["draft", "issued", "sent", "payment_pending", "paid", "lapsed", "cancelled", "superseded"].filter(isRaisedInvoice),
+    ["draft", "issued", "sent", "payment_pending", "paid", "lapsed"]
+  )
+  assert.deepEqual([...NOT_RAISED_STATUSES], ["cancelled", "superseded"])
+  assert.equal(notRaisedStatusSql(), "'cancelled', 'superseded'", "the Overview funnel filters on the same list")
+
+  const invoices = [
+    invoice({ status: "draft", openCount: 1, isGrouped: true }),
+    invoice({ status: "draft", openCount: 0, firstOpenedAt: null }),
+    invoice({ status: "lapsed", openCount: 0, firstOpenedAt: null }),
+    invoice({ status: "paid" }),
+    invoice({ status: "superseded", openCount: 4, isGrouped: true }),
+    invoice({ status: "cancelled", openCount: 1 }),
+  ]
+  const engagement = engagementMetrics(invoices)
+  assert.equal(engagement.invoicesRaised, 4)
+  assert.equal(engagement.opened, 2)
+  assert.equal(engagement.neverOpened, 2)
+  assert.equal(renewalMetrics([], invoices).groupedShare, 25, "grouped share uses the same raised set")
 })
 
 test("hours between two UTC timestamps, null when either is missing", () => {

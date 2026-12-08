@@ -16,6 +16,7 @@ import { loadRenewalSettings } from "./settings.ts"
 import { buildSetupChecklist } from "./setup-checklist.ts"
 import type { SetupChecklist } from "./setup-checklist.ts"
 import { addDays } from "./invoice-build.ts"
+import { notRaisedStatusSql } from "./metrics.ts"
 import { loadRenewalList } from "./renewal-list-data.ts"
 import type { ListFranchise } from "./renewal-list-data.ts"
 import { todayInAppZone } from "./app-date.ts"
@@ -35,6 +36,7 @@ export type OverviewData = {
   }
   expiringSoon: ListFranchise[]
   funnel: {
+    /** Proformas created by the cycle or by staff, drafts included; cancelled and superseded ones are left out. */
     invoicesRaised: number
     /** Invoices with at least one reminder actually sent. */
     reminded: number
@@ -74,8 +76,8 @@ export async function loadOverview(db: Queryable = getPool()): Promise<OverviewD
     ),
     db.query<RowDataPacket[]>(
       `SELECT
-         SUM(i.status NOT IN ('cancelled','superseded','draft')) AS raised,
-         SUM(i.status NOT IN ('cancelled','superseded','draft') AND i.open_count > 0) AS opened,
+         SUM(i.status NOT IN (${notRaisedStatusSql()})) AS raised,
+         SUM(i.status NOT IN (${notRaisedStatusSql()}) AND i.open_count > 0) AS opened,
          SUM(EXISTS (SELECT 1 FROM renewal_dispatches d
                       WHERE d.invoice_id = i.id AND d.status = 'sent'
                         AND d.dispatch_type IN ('reminder_first','reminder_second','reminder_final'))) AS reminded,

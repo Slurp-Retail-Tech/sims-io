@@ -424,7 +424,7 @@ async function insertItems(
           outlet_name, ship_to_address, plan_id, assignment_id, license_plan, billing_plan,
           catalog_amount, effective_amount, adjustment_amount, price_source,
           line_amount, tax_rate, previous_valid_until, sort_order)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         invoiceId,
         item.outletSubscriptionId,

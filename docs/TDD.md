@@ -1572,15 +1572,41 @@ Mode – MY" import layout (`buildBukkuRows` / `buildBukkuSheet` in
 `bukku-export.ts`): `#` comment lines, one `$` line naming the template's
 columns, then one row per paid line with an empty first cell. `No.` is the
 linked INV- tax invoice (`parent_invoice_id`) and `Reference No.` the PI-
-proforma. The customer is matched by `Contact Code` from the invoice's
-`bill_to_json`, with `Legal Name` as Bukku's fallback; `Account`, `Tax` (named
-only when the line carries tax) and `Classification Code` come from
+proforma. The customer is matched by `Contact Code` from the franchise's
+billing profile today (`renewal_billing_profiles.bukku_contact_code`), else the
+one in the invoice's `bill_to_json`, with `Legal Name` as Bukku's fallback; the
+export screen lists every invoice without a code (`missingContactCode` in the
+preview) so finance can add it first. `Account`, `Tax` (named only when the
+line carries tax) and `Classification Code` come from
 `renewal_settings.bukku_account_code`, `bukku_tax_code` and
-`bukku_classification_code` (migration 040). The payment method and reference
-go in `Description`, and the outlet ID in the `Field:outlet_id` custom field.
-Paid invoices whose tax invoice is not issued yet are left out and join a
-later batch. Batches generated before the change are CSV and still download as
-CSV.
+`bukku_classification_code` (migration 040). `Title` is the PDF heading
+(`buildDocTitle`: `(RN) FRANCHISE @ OUTLET - SLURP! PLAN LICENSE RENEWAL
+(TERM)`, or `@ N OUTLETS` for a grouped invoice), and `Item Description` is
+the same heading for that row's outlet unless
+`renewal_settings.bukku_description_format` is set (tokens `{heading}`,
+`{plan}`, `{outlet}`, `{period}`, `{oid}`, `{term}`). `Payment Term` and
+`Field:sales_agent` come from the invoice's `document_meta_json` snapshot,
+falling back to the live settings (franchise sales agent, then the default)
+only for invoices raised before snapshots existed (`exportFactsFor`). The
+payment method and reference go in `Description`, and the outlet ID in the
+`Field:outlet_id` custom field. Paid invoices whose tax invoice is not issued
+yet are left out and join a later batch. Batches generated before the change
+are CSV and still download as CSV.
+
+**Invoices raised.** Overview's funnel and Analytics count a proforma as
+raised from the moment the cycle or a person creates it, drafts and lapsed
+ones included; only `cancelled` and `superseded` are left out
+(`NOT_RAISED_STATUSES` / `isRaisedInvoice` in `metrics.ts`, which the Overview
+SQL reads too). Drafts stay drafts until someone clicks Issue, but their link,
+reminders and payment work, so excluding them undercounted the funnel.
+
+**Amount mismatch recovery.** A gateway payment that does not match the
+invoice marks the session `paid`, leaves the invoice `payment_pending`, and
+raises `payment_amount_mismatch`; a later correct callback for the same
+session is a duplicate. Confirmation is unchanged. Staff check the gateway and
+either use **Mark paid offline** with the gateway reference (allowed on any
+open proforma, `payment_pending` included, whatever its sessions say; see
+`offline-payment-rules.ts`), which closes the entry, or refund the payment.
 
 **Renewal message copy.** Every template in `message-templates.ts` opens
 with `GREETING` ("Dear Valued Merchant,") and no longer uses `{picName}`;

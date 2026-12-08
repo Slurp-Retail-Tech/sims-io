@@ -347,8 +347,14 @@ export function buildShipTo(source: DocumentSource): { name: string; lines: stri
   }
 }
 
+/** What the heading reads: the Bukku export builds it from paid lines, not a whole document. */
+export type DocTitleSource = Pick<
+  DocumentSource,
+  "franchiseName" | "billTo" | "companyName" | "franchiseId" | "isGrouped" | "outletCount" | "term"
+> & { lines: ReadonlyArray<Pick<DocumentSourceLine, "outletId" | "outletName" | "licensePlan">> }
+
 /** The one licence plan on the invoice, when every line shares it. */
-function sharedLicensePlan(source: DocumentSource): string | null {
+function sharedLicensePlan(source: DocTitleSource): string | null {
   const plans = [
     ...new Set(
       source.lines
@@ -359,7 +365,7 @@ function sharedLicensePlan(source: DocumentSource): string | null {
   return plans.length === 1 ? plans[0] : null
 }
 
-export function buildDocTitle(source: DocumentSource, suffix?: string): string {
+export function buildDocTitle(source: DocTitleSource, suffix?: string): string {
   // The manual document heads with the franchise's trading name and the
   // outlet, not the billing entity: the merchant recognises the outlet.
   const who = (source.franchiseName?.trim() || billToName(source)).toUpperCase()
