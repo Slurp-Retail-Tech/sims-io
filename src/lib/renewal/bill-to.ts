@@ -25,6 +25,9 @@ export function snapshotOf(profile: BillToSnapshot): BillToSnapshot {
     state: profile.state,
     postcode: profile.postcode,
     country: profile.country,
+    // Profiles never carry these; only a document snapshots its PIC.
+    picName: profile.picName ?? null,
+    picPhone: profile.picPhone ?? null,
   }
 }
 
@@ -65,6 +68,8 @@ export function parseBillToSnapshot(value: unknown): BillToSnapshot | null {
     state: read("state"),
     postcode: read("postcode"),
     country: read("country"),
+    picName: read("picName"),
+    picPhone: read("picPhone"),
   }
 }
 

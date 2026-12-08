@@ -16,6 +16,7 @@ export type PublicLine = {
   catalogMinor: number | null
   adjustmentMinor: number
   amountMinor: number
+  shipToAddress: string | null
 }
 
 export type PublicPayment = {
@@ -49,10 +50,14 @@ export type PublicInvoice = {
   issuedAs: IssuedAs
   poNumber: string | null
   companyName: string | null
+  franchiseName: string | null
   billTo: BillToDetails | null
   franchiseId: string
   issueDate: string | null
   dueDate: string | null
+  paymentTerm: string | null
+  salesAgent: string | null
+  bankTransferRemarks: string | null
   graceEndsOn: string | null
   currencyCode: string
   term: BillingTerm

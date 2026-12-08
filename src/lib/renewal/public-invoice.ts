@@ -16,6 +16,7 @@ import type { ResultSetHeader, RowDataPacket } from "mysql2/promise"
 import { createHash } from "node:crypto"
 
 import { createLogger } from "../logger.ts"
+import { salesAgentForFranchise } from "./billing-profiles.ts"
 import { detailsOf } from "./bill-to.ts"
 import type { BillToDetails, IssuedAs } from "./document-content.ts"
 import { addDays } from "./invoice-build.ts"
@@ -23,6 +24,7 @@ import type { InvoiceTotals } from "./invoice-build.ts"
 import { ensureInvoicePdf, sellerBlockFor } from "./invoice-pdf.ts"
 import {
   findTaxInvoiceForProforma,
+  franchiseNameFor,
   getInvoiceById,
   getInvoiceByToken,
   loadInvoiceItems,
@@ -61,6 +63,8 @@ export type PublicLine = {
   catalogMinor: number | null
   adjustmentMinor: number
   amountMinor: number
+  /** The outlet address snapshotted on the line; null omits it under Ship To. */
+  shipToAddress: string | null
 }
 
 export type PublicPaymentState = {
@@ -102,11 +106,19 @@ export type PublicInvoiceView = {
   issuedAs: IssuedAs
   poNumber: string | null
   companyName: string | null
+  /** The franchise's brand name for the heading; null falls back to the company. */
+  franchiseName: string | null
   /** Bill To details from the billing profile; see `bill-to.ts`. */
   billTo: BillToDetails | null
   franchiseId: string
   issueDate: string | null
   dueDate: string | null
+  /** The payment term printed in the meta block; null prints no row. */
+  paymentTerm: string | null
+  /** The sales agent printed in the meta block; null prints no row. */
+  salesAgent: string | null
+  /** Bank transfer details shown under the pay button; null hides them. */
+  bankTransferRemarks: string | null
   graceEndsOn: string | null
   currencyCode: string
   term: BillingTerm
@@ -128,6 +140,10 @@ export type LoadedPublicInvoice = {
   items: InvoiceItemRecord[]
   lineContexts: LineContext[]
   settings: RenewalSettings
+  /** The franchise's brand name for the heading; null falls back to the company. */
+  franchiseName: string | null
+  /** The sales agent on this franchise's documents: its own, else the default. */
+  salesAgent: string | null
   /** Issued on payment; null until then. */
   taxInvoice: InvoiceRecord | null
 }
@@ -169,8 +185,12 @@ async function loadInvoiceContext(
       ? findTaxInvoiceForProforma(invoice.id, db)
       : Promise.resolve(null),
   ])
-  const lineContexts = await loadLineContexts(invoice, items, db)
-  return { invoice, items, lineContexts, settings, taxInvoice }
+  const [lineContexts, franchiseName, salesAgent] = await Promise.all([
+    loadLineContexts(invoice, items, db),
+    franchiseNameFor(invoice.franchiseId, db),
+    salesAgentForFranchise(invoice.franchiseId, settings.defaultSalesAgent, db),
+  ])
+  return { invoice, items, lineContexts, settings, franchiseName, salesAgent, taxInvoice }
 }
 
 /**
@@ -271,10 +291,14 @@ export function buildPublicView(
     issuedAs: invoice.issuedAs,
     poNumber: invoice.poNumber,
     companyName: invoice.companyName,
+    franchiseName: loaded.franchiseName,
     billTo: detailsOf(invoice.billTo),
     franchiseId: invoice.franchiseId,
     issueDate: invoice.issueDate,
     dueDate: invoice.dueDate,
+    paymentTerm: settings.paymentTerm,
+    salesAgent: loaded.salesAgent,
+    bankTransferRemarks: settings.bankTransferRemarks,
     graceEndsOn: invoice.dueDate
       ? addDays(invoice.dueDate, Math.max(0, settings.graceWindowDays))
       : null,
@@ -294,6 +318,7 @@ export function buildPublicView(
       catalogMinor: item.catalogAmountMinor,
       adjustmentMinor: item.adjustmentAmountMinor,
       amountMinor: item.effectiveAmountMinor,
+      shipToAddress: item.shipToAddress,
     })),
     totals: {
       subtotalMinor: invoice.subtotalMinor,

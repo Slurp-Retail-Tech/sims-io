@@ -34,11 +34,13 @@ test("paid samples carry their payment and each other's numbers", () => {
 test("tax appears only when a rate is configured, and the totals add up", () => {
   const untaxed = buildDocumentContent(buildSampleDocumentSource("proforma", { taxRatePercent: 0, today: "2026-10-09" }))
   assert.equal(untaxed.taxVisible, false)
-  assert.equal(untaxed.total, "RM 2,400.00")
+  // Two outlets at RM 1,200.00 catalog, the second at an agreed RM 1,000.00.
+  assert.equal(untaxed.subtotal, "RM 2,200.00")
+  assert.equal(untaxed.total, "RM 2,200.00")
 
   const source = buildSampleDocumentSource("proforma", { taxRatePercent: 8, today: "2026-10-09" })
-  assert.equal(source.totals.taxMinor, 19_200)
-  assert.equal(source.totals.totalMinor, 259_200)
+  assert.equal(source.totals.taxMinor, 17_600)
+  assert.equal(source.totals.totalMinor, 237_600)
   assert.equal(buildDocumentContent(source).taxVisible, true)
 })
 
@@ -58,6 +60,38 @@ test("the sample prints made-up SSM and TIN under Bill To, so the preview shows 
   const content = buildDocumentContent(buildSampleDocumentSource("proforma", { taxRatePercent: 0, today: "2026-10-22" }))
   assert.ok(content.billTo.lines.includes("SSM 202001000001 (1234567-A)"))
   assert.ok(content.billTo.lines.includes("TIN C00000000000"))
+})
+
+test("the sample shows the PIC, the outlet address, the Disc column and a discount", () => {
+  const content = buildDocumentContent(buildSampleDocumentSource("proforma", { taxRatePercent: 0, today: "2026-10-22" }))
+  assert.ok(content.billTo.lines.includes("Sample PIC"))
+  assert.ok(content.billTo.lines.includes("012-345 6789"))
+  assert.ok(content.shipTo.lines.includes("Sample Outlet One: 101, Jalan Sampel 1, Taman Contoh, 50000 Kuala Lumpur"))
+  assert.equal(content.discountVisible, true)
+  assert.equal(content.lines[1].unitPrice, "RM 1,000.00")
+  assert.equal(content.lines[1].discount, "RM 200.00")
+  assert.equal(content.lines[0].discount, "RM 0.00")
+})
+
+test("the sample carries the payment term, sales agent and bank remarks it is given, and nothing when they are blank", () => {
+  const withDetails = buildDocumentContent(
+    buildSampleDocumentSource("proforma", {
+      taxRatePercent: 0,
+      today: "2026-10-22",
+      paymentTerm: "NET30",
+      salesAgent: "Sample Agent",
+      bankTransferRemarks: "Bank: Sample Bank\nAccount: 0000 1111 2222",
+    })
+  )
+  const meta = Object.fromEntries(withDetails.docMeta.map((row) => [row.label, row.value]))
+  assert.equal(meta["Payment Term"], "NET30")
+  assert.equal(meta["Sales Agent"], "Sample Agent")
+  assert.deepEqual(withDetails.remarksLines, ["Bank: Sample Bank", "Account: 0000 1111 2222"])
+
+  const blank = buildDocumentContent(buildSampleDocumentSource("proforma", { taxRatePercent: 0, today: "2026-10-22" }))
+  assert.ok(!blank.docMeta.some((row) => row.label === "Payment Term"))
+  assert.ok(!blank.docMeta.some((row) => row.label === "Sales Agent"))
+  assert.deepEqual(blank.remarksLines, [])
 })
 
 test("the quotation sample is a QT- numbered proforma with a PO number", () => {

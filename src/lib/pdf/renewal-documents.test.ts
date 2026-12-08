@@ -20,6 +20,7 @@ function source(overrides: Partial<DocumentSource> = {}): DocumentSource {
     paidVia: null,
     paymentReference: null,
     companyName: "Kedai Kopi Sdn Bhd",
+    franchiseName: "Kedai Kopi",
     franchiseId: "501",
     paymentEmail: null,
     isGrouped: false,
@@ -134,6 +135,33 @@ test("receipt and tax invoice render with the titles the page uses", async () =>
     )
   )
   assert.equal(tax.getTitle(), "TAX INVOICE INV-2026/10-003")
+})
+
+test("a discounted, six-month document with bank remarks renders as one page", async () => {
+  const bytes = await renderRenewalDocument(
+    document({
+      term: "bi_annually",
+      periodEnd: "2027-04-02",
+      paymentTerm: "NET30",
+      salesAgent: "Aisyah Contoh",
+      bankTransferRemarks:
+        "Bank transfer: Sample Bank 0000 1111 2222, Sample Company Sdn Bhd\nPut your outlet name in the reference.\nEmail proof to renewals@example.test.",
+      lines: [
+        {
+          ...source().lines[0],
+          outletName: "Outlet Three, Bangsar",
+          shipToAddress: "12, Jalan Contoh 3\n50480 Kuala Lumpur",
+          catalogMinor: 120000,
+          adjustmentMinor: -20000,
+          amountMinor: 100000,
+        },
+      ],
+      totals: { subtotalMinor: 100000, taxRatePercent: 0, taxMinor: 0, totalMinor: 100000 },
+    })
+  )
+  assert.equal(Buffer.from(bytes.slice(0, 5)).toString(), "%PDF-")
+  const parsed = await PDFDocument.load(bytes)
+  assert.equal(parsed.getPageCount(), 1)
 })
 
 test("dates are read literally, never through the local timezone", () => {

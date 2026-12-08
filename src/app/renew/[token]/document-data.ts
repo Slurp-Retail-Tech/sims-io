@@ -14,6 +14,7 @@ import {
   buildDocMeta,
   buildDocTitle as contentDocTitle,
   buildShipTo as contentShipTo,
+  bankRemarkLines,
 } from "@/lib/renewal/document-content"
 import type {
   DocMetaRow,
@@ -37,9 +38,13 @@ export function documentSourceFor(view: PublicInvoice, kind: DocumentKind = "pro
     paidVia: view.paidVia,
     paymentReference: view.paymentReference,
     companyName: view.companyName,
+    franchiseName: view.franchiseName,
     billTo: view.billTo,
     franchiseId: view.franchiseId,
     paymentEmail: view.paymentEmail,
+    paymentTerm: view.paymentTerm,
+    salesAgent: view.salesAgent,
+    bankTransferRemarks: view.bankTransferRemarks,
     isGrouped: view.isGrouped,
     outletCount: view.outletCount,
     term: view.term,
@@ -69,6 +74,16 @@ export function buildDocTitle(view: PublicInvoice, suffix?: string): string {
 
 export function buildDocLines(view: PublicInvoice): DocumentLineRow[] {
   return contentDocLines(documentSourceFor(view))
+}
+
+/** Whether the document carries a Disc column: only when something came off the price. */
+export function buildDiscountVisible(view: PublicInvoice): boolean {
+  return view.lines.some((line) => line.adjustmentMinor < 0)
+}
+
+/** The bank transfer remarks printed on the document; empty when none are set. */
+export function buildRemarksLines(view: PublicInvoice): string[] {
+  return bankRemarkLines(view.bankTransferRemarks)
 }
 
 export function buildProformaDocMeta(view: PublicInvoice): DocMetaRow[] {

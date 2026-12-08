@@ -1704,10 +1704,52 @@ were rendered with. An open proforma can be re-rendered with **Re-print
 proforma** (`reprint_proforma` action, recorded in the timeline); issued tax
 invoices and receipts are never re-rendered.
 
+**Proforma parity with the finance team's manual document.** The manual
+proforma the finance team issues by hand carries a payment term, a sales agent,
+the PIC's name and phone under Bill To, the outlet's street address under Ship
+To, and bank transfer details. SIMS now prints the same, from migration 047.
+
+- The heading names the franchise and the outlet, not the billing entity:
+  `(RN) <franchise> @ <outlet> - SLURP! <PLAN> LICENSE RENEWAL (YEARLY)`.
+  The franchise is `merchants.name` (the POS brand; the legal company name is
+  `$.company` and belongs under Bill To), read by `franchiseNameFor`. A grouped
+  invoice heads with `<n> OUTLETS`, and a franchise whose outlets resolve to
+  different plans heads without a plan name. A missing merchant row falls back
+  to the company name, as before.
+- Dates in the meta block are `dd/mm/yyyy` (`docShortDate`); the renewal line
+  reads `SUBSCRIPTION DURATION: 30 JAN 2025 - 30 JAN 2026`.
+- `renewal_settings.payment_term` (`NET30`), `default_sales_agent` and
+  `bank_transfer_remarks` (newline per printed line, 8 lines) are edited on
+  Renewal Settings. An empty value prints nothing. A franchise can name its own
+  agent on Billing Profiles (`renewal_franchise_settings.sales_agent`,
+  `setSalesAgent`), falling back to the default.
+- Bill To adds the renewal PIC's name and phone. They are resolved when the
+  document is created (`billToSnapshotWithPic`) and stored in
+  `renewal_invoices.bill_to_json` beside the billing profile, so a later change
+  of contact does not rewrite a document that has already been issued.
+  `refreshOpenDocuments` preserves them when a profile changes.
+- Ship To prints `Outlet Name: <outlet>` and the outlet street address, from
+  `outlet_subscriptions.ship_to_address` (045), snapshotted onto
+  `renewal_invoice_items.ship_to_address` when the document is created. A
+  missing address (or an item issued before 047) simply omits the lines. A
+  grouped invoice names every outlet and its address.
+- The line's U/Price is the price actually charged (the agreed price), and Amt
+  equals it. The catalog price and the adjustment stay in
+  `renewal_invoice_items`; a **Disc** column appears only when a line carries a
+  discount, and nothing prints "catalog minus adjustment".
+- Bank transfer details print as a **Remarks** block beside the online **How to
+  pay** block on the proforma (and a quotation), and under the pay button on
+  `/renew/{token}` while the renewal is payable. A receipt or tax invoice
+  records a payment already made and carries no remarks. Online payment is
+  unaffected: bank transfer is the fallback for merchants who will not pay
+  online.
+
 **Document preview.** **Preview documents** on the Company details card in
 Renewal Settings opens a dialog with a toggle between a sample proforma, tax
 invoice and receipt (`sample-document.ts`: a made-up
-two-outlet renewal whose every name and number says SAMPLE) drawn by the
+two-outlet renewal whose every name and number says SAMPLE, one outlet at an
+agreed price so the Disc column shows, with a PIC, outlet addresses, and the
+payment term, sales agent and bank remarks as typed) drawn by the
 merchant page's `RenewalDocumentCard`. The on-screen preview follows the form
 as it is typed, through `previewSellerBlock`, which applies `buildSellerBlock`'s
 rules over the environment-only letterhead the settings GET returns as
