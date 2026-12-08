@@ -7,6 +7,7 @@ import {
   IMPORT_REASON_PREFIX,
   WorkingState,
   defaultPlanByTier,
+  parseImportOptionsInput,
   planBookImport,
   planFranchise,
   resolveBookRows,
@@ -555,4 +556,22 @@ test("options: defaults per tier, and choices checked against the catalog", () =
     "The default plan is not an active plan in the catalog.",
     "Essential is a essential plan, so it cannot price meal outlets.",
   ])
+})
+
+test("options from the request: digit ids only, known tiers only, approve only when true", () => {
+  assert.deepEqual(parseImportOptionsInput({ planByTier: { essential: "11", meal: "" }, defaultPlanId: "12", approvePrices: true }), {
+    ok: true,
+    value: { planByTier: { essential: "11" }, defaultPlanId: "12", approvePrices: true },
+  })
+  assert.deepEqual(parseImportOptionsInput({ approvePrices: "yes" }), {
+    ok: true,
+    value: { planByTier: {}, defaultPlanId: null, approvePrices: false },
+  })
+  assert.equal(parseImportOptionsInput(null).ok, false)
+  assert.equal(parseImportOptionsInput([]).ok, false)
+  assert.equal(parseImportOptionsInput({ defaultPlanId: "1 OR 1=1" }).ok, false)
+  assert.equal(parseImportOptionsInput({ defaultPlanId: 12 }).ok, false)
+  assert.equal(parseImportOptionsInput({ planByTier: { gold: "11" } }).ok, false)
+  assert.equal(parseImportOptionsInput({ planByTier: { meal: "x" } }).ok, false)
+  assert.equal(parseImportOptionsInput({ planByTier: [] }).ok, false)
 })

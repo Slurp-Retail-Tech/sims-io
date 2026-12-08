@@ -11,6 +11,7 @@ import {
   ClipboardList,
   ContactRound,
   Download,
+  FileUp,
   FolderKanban,
   Handshake,
   LayoutDashboard,
@@ -195,6 +196,11 @@ export const renewalRetentionNav: NavItem[] = [
     title: "Billing Profiles",
     url: "/renewal-retention/billing-profiles",
     icon: Building2,
+  },
+  {
+    title: "Import",
+    url: "/renewal-retention/import",
+    icon: FileUp,
   },
   {
     title: "Bukku Export",

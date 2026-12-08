@@ -242,6 +242,8 @@ export type FranchisePlan = {
 
 export type BookImportPlan = {
   groups: FranchiseGroup[]
+  /** Rows that could not be imported, with why. */
+  rejected: Map<number, string[]>
   franchises: FranchisePlan[]
   rows: RowOutcome[]
   counts: ImportCounts
@@ -423,6 +425,45 @@ export function validateImportOptions(
     }
   }
   return errors
+}
+
+export type ImportOptionsInput = Pick<BookImportOptions, "planByTier" | "defaultPlanId" | "approvePrices">
+
+/**
+ * Read the import form's options from the request: the plan per tier, the
+ * default plan and whether to approve imported prices. Ids are strings of
+ * digits; anything else is refused rather than ignored.
+ */
+export function parseImportOptionsInput(value: unknown): { ok: true; value: ImportOptionsInput } | { ok: false; message: string } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { ok: false, message: "Send the import options." }
+  }
+  const record = value as Record<string, unknown>
+  const id = (entry: unknown): string | null | undefined => {
+    if (entry === null || entry === undefined || entry === "") return null
+    return typeof entry === "string" && /^\d+$/.test(entry) ? entry : undefined
+  }
+
+  const defaultPlanId = id(record.defaultPlanId)
+  if (defaultPlanId === undefined) {
+    return { ok: false, message: "The default plan is not a plan id." }
+  }
+  const planByTier: Partial<Record<LicensePlan, string>> = {}
+  const tiers = record.planByTier ?? {}
+  if (typeof tiers !== "object" || Array.isArray(tiers) || tiers === null) {
+    return { ok: false, message: "The plan per licence tier is not readable." }
+  }
+  for (const [tier, entry] of Object.entries(tiers as Record<string, unknown>)) {
+    if (!(LICENSE_PLANS as readonly string[]).includes(tier)) {
+      return { ok: false, message: `"${tier}" is not a licence tier.` }
+    }
+    const planId = id(entry)
+    if (planId === undefined) {
+      return { ok: false, message: `The plan for ${tier} is not a plan id.` }
+    }
+    if (planId) planByTier[tier as LicensePlan] = planId
+  }
+  return { ok: true, value: { planByTier, defaultPlanId, approvePrices: record.approvePrices === true } }
 }
 
 /**
@@ -1208,7 +1249,7 @@ export function planBookImport(
   const work = new WorkingState(state)
   const { groups, rejected } = resolveBookRows(rows, work)
   const franchises = groups.map((group) => planFranchise(group, work, options))
-  return { groups, franchises, ...summarizeOutcomes(rows, rejected, franchises) }
+  return { groups, rejected, franchises, ...summarizeOutcomes(rows, rejected, franchises) }
 }
 
 /**
