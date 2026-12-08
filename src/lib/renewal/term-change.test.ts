@@ -145,3 +145,24 @@ test("a switch whose repriced line would need approval is refused", () => {
   })
   assert.deepEqual(result, { ok: false, reason: "requires_approval", outletId: "3" })
 })
+
+test("a switch onto an approved agreed price beyond the threshold is allowed", () => {
+  // RM350.00 against RM700.00 is 50% off; the approval covers both terms.
+  const approved: AssignmentRecord = {
+    ...assignment,
+    overridePriceAnnuallyMinor: 60000,
+    overridePriceBiAnnuallyMinor: 35000,
+    overrideReason: "Pilot price",
+    approvalStatus: "approved",
+  }
+  const result = repriceInvoiceForTerm({
+    lines: [line({ assignment: approved })],
+    term: "bi_annually",
+    taxRatePercent: 0,
+    thresholdPercent: 15,
+  })
+  assert.ok(result.ok)
+  if (!result.ok) return
+  assert.equal(result.lines[0].effectiveMinor, 35000)
+  assert.equal(result.lines[0].adjustmentMinor, -35000)
+})

@@ -863,7 +863,7 @@ async function resolveOutletPrice(context: {
     )
     return null
   }
-  if (price.requiresApproval) {
+  if (price.awaitingApproval) {
     await block(
       "override_pending_approval",
       "The resolved price varies from the catalog beyond the threshold and needs approval."

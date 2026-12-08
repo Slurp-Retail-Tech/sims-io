@@ -64,6 +64,22 @@ test("refuses an override still waiting for approval", () => {
   assert.deepEqual(priced, { ok: false, reason: "Its price override is waiting for approval." })
 })
 
+test("prices an approved override beyond the threshold", () => {
+  // RM600.00 against RM1,200.00 is 50% off; approved, so it bills.
+  const approved = { ...assignment, overridePriceAnnuallyMinor: 60000, approvalStatus: "approved" as const }
+  const priced = priceOutletForTerm({ subscription, assignments: [approved], plans, term: "annually", thresholdPercent: 15 })
+  assert.ok(priced.ok)
+  assert.equal(priced.line.effectiveAmountMinor, 60000)
+  assert.equal(priced.line.adjustmentAmountMinor, -60000)
+  assert.equal(priced.line.priceSource, "assignment_override")
+})
+
+test("refuses a rejected override", () => {
+  const rejected = { ...assignment, overridePriceAnnuallyMinor: 60000, approvalStatus: "rejected" as const }
+  const priced = priceOutletForTerm({ subscription, assignments: [rejected], plans, term: "annually", thresholdPercent: 15 })
+  assert.equal(priced.ok, false)
+})
+
 test("reseller-billed and held outlets cannot be billed by Slurp", () => {
   assert.equal(outletBlockReason(subscription), null)
   assert.match(outletBlockReason({ ...subscription, billedBy: "reseller" }) ?? "", /reseller/)

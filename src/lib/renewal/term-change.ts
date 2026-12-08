@@ -15,6 +15,8 @@
  *    on another term would discard their decision.
  *  - A repriced line that would need approval blocks the switch. The variance
  *    threshold does not stop applying because the merchant is the one asking.
+ *    An agreed price already approved on the assignment does not block: the
+ *    approval covers both terms.
  *
  * Pure and runtime-free so it can be unit-tested under `node --test`.
  */
@@ -121,7 +123,7 @@ export function repriceInvoiceForTerm(input: {
     if (price.status === "plan_missing_term_price") {
       return { ok: false, reason: "term_unavailable", outletId: line.outletId }
     }
-    if (price.requiresApproval) {
+    if (price.awaitingApproval) {
       return { ok: false, reason: "requires_approval", outletId: line.outletId }
     }
     repriced.push({

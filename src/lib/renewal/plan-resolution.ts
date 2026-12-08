@@ -85,8 +85,18 @@ export type PriceResolution =
       source: PriceSource
       /** Absolute variance from catalog, in percent. Null when catalog is zero. */
       variancePercent: number | null
-      /** True when the variance exceeds the configured threshold. */
+      /**
+       * True when the variance exceeds the configured threshold, whether or
+       * not anyone has signed it off. Describes the price, not the line's
+       * state: reporting reads it as "this was a big departure".
+       */
       requiresApproval: boolean
+      /**
+       * True when the price is past the threshold and no sign-off is on
+       * record for it. This, not `requiresApproval`, decides whether the
+       * line may be invoiced: an approved agreed price bills.
+       */
+      awaitingApproval: boolean
     }
   | { status: "plan_missing_term_price"; term: BillingTerm }
 
@@ -243,9 +253,13 @@ export function resolvePriceForLine(input: {
         source: "cycle_override",
         variancePercent: null,
         requiresApproval: false,
+        awaitingApproval: false,
       }
     }
-    return settle(baseline, cycleOverrideMinor, "cycle_override", thresholdPercent)
+    // A one-off price is gated when it is applied (`applyCycleOverride`
+    // refuses it without the approve key), and nothing records that sign-off
+    // in a form this function sees, so its approval behaviour is unchanged.
+    return settle(baseline, cycleOverrideMinor, "cycle_override", thresholdPercent, false)
   }
 
   if (assignmentOverride !== null) {
@@ -258,13 +272,17 @@ export function resolvePriceForLine(input: {
         source: "assignment_override",
         variancePercent: null,
         requiresApproval: false,
+        awaitingApproval: false,
       }
     }
+    // `resolvePlanForOutlet` already refuses a pending or rejected
+    // override; an approved one carries its sign-off for both terms.
     return settle(
       planCatalog,
       assignmentOverride,
       "assignment_override",
-      thresholdPercent
+      thresholdPercent,
+      assignment?.approvalStatus === "approved"
     )
   }
 
@@ -280,6 +298,7 @@ export function resolvePriceForLine(input: {
     source: "catalog",
     variancePercent: 0,
     requiresApproval: false,
+    awaitingApproval: false,
   }
 }
 
@@ -305,9 +324,12 @@ function settle(
   catalogMinor: number,
   effectiveMinor: number,
   source: PriceSource,
-  thresholdPercent: number
+  thresholdPercent: number,
+  /** Sign-off for this departure is already on record. */
+  approved: boolean
 ): PriceResolution {
   const variance = variancePercent(catalogMinor, effectiveMinor)
+  const requiresApproval = variance !== null && variance > thresholdPercent
   return {
     status: "resolved",
     catalogMinor,
@@ -315,7 +337,8 @@ function settle(
     adjustmentMinor: adjustmentMinor(catalogMinor, effectiveMinor),
     source,
     variancePercent: variance,
-    requiresApproval: variance !== null && variance > thresholdPercent,
+    requiresApproval,
+    awaitingApproval: requiresApproval && !approved,
   }
 }
 

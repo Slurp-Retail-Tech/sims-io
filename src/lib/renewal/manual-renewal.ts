@@ -52,7 +52,7 @@ export function priceOutletForTerm(input: {
   if (price.status === "plan_missing_term_price") {
     return { ok: false, reason: `${plan.planName} has no ${term === "annually" ? "1-year" : "6-month"} price.` }
   }
-  if (price.requiresApproval) {
+  if (price.awaitingApproval) {
     return { ok: false, reason: "Its price varies from the catalog beyond the threshold and needs approval." }
   }
   return {
