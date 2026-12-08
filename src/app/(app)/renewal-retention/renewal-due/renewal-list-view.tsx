@@ -17,6 +17,8 @@ import {
 import { useToast } from "@/components/toast-provider"
 import { cn } from "@/lib/utils"
 
+import { BillingSwitchesDialog } from "../billing-switches-dialog"
+import type { BillingSwitchesTarget } from "../billing-switches-dialog"
 import { NewRenewalDialog } from "../invoices/new-renewal-dialog"
 import { NonRenewalDialog } from "../non-renewal-dialog"
 import type { NonRenewalTarget } from "../non-renewal-dialog"
@@ -107,7 +109,16 @@ function monthLabel(month: string): string {
  * Filters run in the browser. The list is a bounded working view, so a
  * search that round-tripped would only add latency.
  */
-export function RenewalListView({ actionCount, canCreate }: { actionCount: number; canCreate: boolean }) {
+export function RenewalListView({
+  actionCount,
+  canCreate,
+  canManageSubscriptions,
+}: {
+  actionCount: number
+  canCreate: boolean
+  canManageSubscriptions: boolean
+}) {
+  const [switchesFor, setSwitchesFor] = React.useState<BillingSwitchesTarget | null>(null)
   const [creatingFor, setCreatingFor] = React.useState<{ franchiseId: string; outletId: string } | null>(null)
   const [reasonTarget, setReasonTarget] = React.useState<NonRenewalTarget | null>(null)
   const { showToast } = useToast()
@@ -345,6 +356,19 @@ export function RenewalListView({ actionCount, canCreate }: { actionCount: numbe
                         <span>{franchise.note}</span>
                       </div>
                     ) : null}
+                    {canManageSubscriptions ? (
+                      <div className="flex justify-end border-b px-5 py-1.5">
+                        <button
+                          type="button"
+                          className="text-primary text-xs hover:underline"
+                          onClick={() =>
+                            setSwitchesFor({ franchiseId: franchise.franchiseId, label: franchise.name ?? `Franchise ${franchise.franchiseId}` })
+                          }
+                        >
+                          Billing switches: grouped invoice, hold, reseller, active
+                        </button>
+                      </div>
+                    ) : null}
                     <div className={cn("text-muted-foreground grid gap-3 border-b px-5 py-2 text-[11px] tracking-[0.05em] uppercase", OUTLET_GRID)}>
                       <span>Outlet</span>
                       <span>Plan · resolved from</span>
@@ -459,6 +483,15 @@ export function RenewalListView({ actionCount, canCreate }: { actionCount: numbe
           setReasonTarget(null)
           void load()
         }}
+      />
+
+      <BillingSwitchesDialog
+        target={switchesFor}
+        canManage={canManageSubscriptions}
+        onOpenChange={(open) => {
+          if (!open) setSwitchesFor(null)
+        }}
+        onChanged={() => void load()}
       />
 
       <NewRenewalDialog

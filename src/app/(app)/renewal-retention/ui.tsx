@@ -372,6 +372,28 @@ export type RunStatus = {
   subscriptionsInWindow: number
   readinessWindowDays: number
   invoiceWindowDays: number
+  /** "Pilot scope: …", or null when the nightly check covers every outlet. */
+  scopeLabel?: string | null
+}
+
+/**
+ * The pilot scope, stated where the nightly check's results are read, so an
+ * empty queue or a short invoice list is never mistaken for the whole book.
+ * Renders nothing when no scope is set.
+ */
+export function PilotScopeNotice({ label }: { label: string | null | undefined }) {
+  if (!label) {
+    return null
+  }
+  return (
+    <div className="flex items-start gap-2 rounded-[calc(var(--radius)+2px)] border border-sky-500/30 bg-sky-500/8 px-4 py-2.5 text-[0.8125rem] text-sky-900 dark:text-sky-100">
+      <span className="font-medium">{label}.</span>
+      <span className="text-muted-foreground">
+        The nightly check, Actions Required and reminders cover these outlets only. Invoices already raised, payments
+        and New renewal are not limited. Change it in Settings.
+      </span>
+    </div>
+  )
 }
 
 /**

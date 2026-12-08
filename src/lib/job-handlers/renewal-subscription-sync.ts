@@ -7,6 +7,7 @@ import { RENEWAL_SUBSCRIPTION_SYNC_JOB_TYPE } from "../job-types.ts"
 import { decideSubscriptionSync } from "../renewal/subscription-sync.ts"
 import type { ValidUntilDrift } from "../renewal/subscription-sync.ts"
 import { reconcileDriftForBatch } from "../renewal/pos-drift-store.ts"
+import { loadRenewalSettings } from "../renewal/settings.ts"
 import {
   applySubscriptionChanges,
   insertSubscription,
@@ -63,6 +64,9 @@ export const renewalSubscriptionSyncJobHandler: JobHandler = {
   async handle(context, _params, cursorValue): Promise<JobSliceOutcome> {
     let cursor = parseCursor(cursorValue)
     let progress: JobProgress = { ...EMPTY_PROGRESS }
+    // Read once per slice. Empty by default, so POS status never switches an
+    // outlet off until staff list the statuses that mean closed.
+    const { posClosedStatuses } = await loadRenewalSettings()
 
     while (hasBudget(context.deadlineAt, Date.now())) {
       const batch = await readPosOutletBatch(cursor.afterRowId)
@@ -77,7 +81,7 @@ export const renewalSubscriptionSyncJobHandler: JobHandler = {
 
       for (const snapshot of batch.snapshots) {
         const key = subscriptionKey(snapshot.franchiseId, snapshot.outletId)
-        const decision = decideSubscriptionSync(snapshot, existing.get(key) ?? null)
+        const decision = decideSubscriptionSync(snapshot, existing.get(key) ?? null, posClosedStatuses)
 
         if (decision.action !== "insert" && decision.drift) {
           drifts.push(decision.drift)
@@ -85,7 +89,7 @@ export const renewalSubscriptionSyncJobHandler: JobHandler = {
 
         try {
           if (decision.action === "insert") {
-            const inserted = await insertSubscription(snapshot)
+            const inserted = await insertSubscription(snapshot, posClosedStatuses)
             progress = {
               ...progress,
               // A row that lost the insert race already exists and is correct,

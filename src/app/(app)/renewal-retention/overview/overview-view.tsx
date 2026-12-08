@@ -18,7 +18,7 @@ import { cn } from "@/lib/utils"
 
 import { METRIC_HELP } from "@/lib/renewal/help-text"
 
-import { daysLabel, KpiTile, longDate, money, PageHeader, Pill, plural, shortDateTime, TONE_DOT, TONE_TEXT } from "../ui"
+import { daysLabel, KpiTile, longDate, money, PageHeader, Pill, PilotScopeNotice, plural, shortDateTime, TONE_DOT, TONE_TEXT } from "../ui"
 import type { Tone } from "../ui"
 
 type Franchise = {
@@ -48,6 +48,7 @@ type Setup = { steps: SetupStep[]; doneCount: number; complete: boolean }
 type Overview = {
   setup?: Setup
   today: string
+  scopeLabel?: string | null
   lastRun: { finishedAt: string | null; status: string | null } | null
   kpis: {
     expiringIn30: { count: number; potentialMinor: number }
@@ -148,6 +149,8 @@ export function OverviewView() {
             : "The nightly run has not happened yet"}
         </span>
       </PageHeader>
+
+      <PilotScopeNotice label={data.scopeLabel} />
 
       {data.setup && !data.setup.complete ? <SetupChecklistCard setup={data.setup} /> : null}
 

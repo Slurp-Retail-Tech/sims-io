@@ -25,6 +25,8 @@
  * Pure and runtime-free so it is unit-tested.
  */
 
+import { isInCycleScope } from "./cycle-scope.ts"
+import type { CycleScope } from "./cycle-scope.ts"
 import type { Channel, RecipientRole, ResolvedRecipient } from "./pic-resolution.ts"
 
 export type DispatchType = "reminder_first" | "reminder_second" | "reminder_final" | "receipt"
@@ -191,6 +193,67 @@ export function cancelReason(
   }
   if (invoice.dueDate && invoice.dueDate < today) {
     return "The licence has already expired; the cadence ends at expiry."
+  }
+  return null
+}
+
+/** One outlet on an invoice, as its subscription stands at send time. */
+export type ReminderOutletState = {
+  outletId: string
+  franchiseId: string
+  /** False when the outlet has no live subscription row any more. */
+  found: boolean
+  isActive: boolean
+  billingHold: boolean
+  billedBy: "slurp" | "reseller"
+  /** `YYYY-MM-DD`, or null where SIMS has no expiry date. */
+  validUntilDate: string | null
+}
+
+/**
+ * Whether a queued row is re-checked against its outlets before sending:
+ * reminders are, receipts never (a payment already made is always
+ * acknowledged).
+ */
+export function rechecksOutletsBeforeSending(dispatchType: DispatchType): boolean {
+  return REMINDER_TYPES.includes(dispatchType)
+}
+
+/**
+ * Why a queued reminder must be skipped because of its outlets, or null to
+ * send it.
+ *
+ * The cycle only queues reminders for outlets it bills, but a reminder queued
+ * last night can wait hours for the send window. If since then any outlet on
+ * the invoice was switched off, put on a billing hold, handed to a reseller or
+ * left the pilot scope, the reminder is skipped: asking the merchant to pay
+ * for an outlet staff have just taken out of billing is the thing those
+ * switches exist to stop. Receipts never come here; a payment already made is
+ * always acknowledged. The scope rule is the cycle's own (`isInCycleScope`),
+ * so a reminder is skipped exactly when tonight's cycle would not queue it.
+ */
+export function reminderSkipReason(
+  outlets: readonly ReminderOutletState[],
+  scope: CycleScope,
+  inScopeFranchiseIds?: ReadonlySet<string>
+): string | null {
+  for (const outlet of outlets) {
+    const name = `Outlet ${outlet.outletId}`
+    if (!outlet.found) {
+      return `Skipped: ${name} no longer has a subscription in SIMS.`
+    }
+    if (!outlet.isActive) {
+      return `Skipped: ${name} was switched off for renewals.`
+    }
+    if (outlet.billedBy === "reseller") {
+      return `Skipped: ${name} is billed by a reseller.`
+    }
+    if (outlet.billingHold) {
+      return `Skipped: ${name} is on billing hold.`
+    }
+    if (!isInCycleScope(outlet, scope, inScopeFranchiseIds)) {
+      return `Skipped: ${name} is outside the pilot scope.`
+    }
   }
   return null
 }

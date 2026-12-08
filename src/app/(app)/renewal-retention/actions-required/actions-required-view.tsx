@@ -9,7 +9,7 @@ import { Card, CardContent } from "@/components/ui/card"
 import { useToast } from "@/components/toast-provider"
 import { cn } from "@/lib/utils"
 
-import { daysLabel, Hint, PageHeader, Pill, PillTabs, RunStatusLine, TONE_TEXT } from "../ui"
+import { daysLabel, Hint, PageHeader, Pill, PillTabs, PilotScopeNotice, RunStatusLine, TONE_TEXT } from "../ui"
 import type { RunStatus, Tone } from "../ui"
 import { AssignmentDialog } from "../plans/assignment-dialog"
 import type { Plan } from "../plans/types"
@@ -316,6 +316,8 @@ export function ActionsRequiredView({
           ]}
         />
       </PageHeader>
+
+      <PilotScopeNotice label={runStatus?.scopeLabel} />
 
       {loading ? (
         <p className="text-muted-foreground text-sm">Loading the queue…</p>

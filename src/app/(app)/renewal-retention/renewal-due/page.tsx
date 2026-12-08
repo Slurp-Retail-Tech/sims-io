@@ -11,6 +11,7 @@ export default async function RenewalListPage() {
     <RenewalListView
       actionCount={actionCount}
       canCreate={canAccessPath(user.role, user.pageAccess, "/renewal-retention/invoices/manage")}
+      canManageSubscriptions={canAccessPath(user.role, user.pageAccess, "/renewal-retention/subscriptions/manage")}
     />
   )
 }
