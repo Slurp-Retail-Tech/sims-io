@@ -37,6 +37,7 @@
 import type { ContactMapping } from "../contact-mappings.ts"
 import { BOOK_HOLD_PREFIX, phoneVariants } from "./book-import-parse.ts"
 import type { BookBilling, BookPerson, ParsedBookRow } from "./book-import-parse.ts"
+import { isMobileNumber } from "./channel-defaults.ts"
 import { decidePicMapping } from "./pic-mapping.ts"
 import { isUsableEmail, toE164 } from "./pic-resolution.ts"
 import type { Channel } from "./pic-resolution.ts"
@@ -1240,11 +1241,16 @@ function planContacts(
   }
 }
 
-/** The channels a contact can be reached on: email when its address is usable, WhatsApp when it has a mobile. */
+/**
+ * The channels a contact can be reached on: email when its address is usable,
+ * WhatsApp when its primary phone is a Malaysian or Singapore mobile. The
+ * same rule as designating a PIC (`defaultChannelsToEnable`): WhatsApp on a
+ * landline cannot be delivered, so a landline is left for a person to decide.
+ */
 function channelsFor(email: string, phones: readonly string[]): ChannelSetting[] {
   const channels: ChannelSetting[] = []
   if (isUsableEmail(email)) channels.push({ channel: "email", isEnabled: true })
-  if (phones.length > 0 && toE164(phones[0])) channels.push({ channel: "whatsapp", isEnabled: true })
+  if (phones.length > 0 && isMobileNumber(toE164(phones[0]))) channels.push({ channel: "whatsapp", isEnabled: true })
   return channels
 }
 

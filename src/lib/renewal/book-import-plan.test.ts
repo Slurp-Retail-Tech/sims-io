@@ -574,6 +574,42 @@ test("contacts are reused by email across franchises, and a known phone is not c
   assert.equal(plan.counts.contactsCreated, 1)
 })
 
+test("an existing contact without channels gets WhatsApp only when its primary phone is a mobile", () => {
+  const contact = (id: string, email: string, phones: string[]): ContactSnapshot => ({
+    id,
+    name: `Contact ${id}`,
+    email,
+    phones,
+    channels: [],
+    mappings: [],
+  })
+  const rows = [
+    row({ fid: "9001", oid: "1", people: [person(1, "landline@contoh.test")] }),
+    row({ fid: "9002", oid: "1", people: [person(1, "mobile@contoh.test")] }),
+    row({ fid: "9003", oid: "1", people: [person(1, "singapore@contoh.test")] }),
+    row({ fid: "9004", oid: "1", people: [person(1, "sgdesk@contoh.test")] }),
+  ]
+  const plan = planBookImport(
+    rows,
+    state({
+      subscriptions: rows.map((entry) => subscription(entry.fid, "1")),
+      contacts: [
+        // Landline first, a mobile second: the primary decides, as when designating a PIC.
+        contact("501", "landline@contoh.test", ["0312345678", "0123456789"]),
+        contact("502", "mobile@contoh.test", ["0123456789"]),
+        contact("503", "singapore@contoh.test", ["+6591234567"]),
+        contact("504", "sgdesk@contoh.test", ["+6561234567"]),
+      ],
+    }),
+    OPTIONS
+  )
+  const channels = plan.franchises.map((franchise) => {
+    const op = franchise.ops.find((entry) => entry.kind === "set_contact_channels")
+    return op?.kind === "set_contact_channels" ? op.channels.map((entry) => entry.channel) : null
+  })
+  assert.deepEqual(channels, [["email"], ["email", "whatsapp"], ["email", "whatsapp"], ["email"]])
+})
+
 test("a PIC slot held by someone else is kept; CCs are added beside it", () => {
   const holder: ContactSnapshot = {
     id: "401",
