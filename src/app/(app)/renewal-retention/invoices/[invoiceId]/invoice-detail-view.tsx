@@ -300,6 +300,16 @@ function describeEvent(event: Event, invoice: Invoice): TimelineEntry {
       return { ...base, title: "Payer email re-send requested", tone: "amber", detail: String(payload.to ?? "") }
     case "dispatch_resend_requested":
       return { ...base, title: "Message resend requested", tone: "amber", detail: `${plural(Number(payload.recipients ?? 0), "recipient")}` }
+    case "whatsapp_reminder_skipped": {
+      const type = String(payload.dispatchType ?? "") as Dispatch["dispatchType"]
+      const emailRows = Number(payload.emailRows ?? 0)
+      return {
+        ...base,
+        title: `${DISPATCH_LABEL[type] ?? "Reminder"} · WhatsApp skipped`,
+        tone: "amber",
+        detail: `${String(payload.reason ?? "")}. ${emailRows > 0 ? `Sent by email only (${plural(emailRows, "recipient")}).` : "Nobody on this invoice has email, so this reminder reaches no one."}`,
+      }
+    }
     case "post_payment_retry_requested":
       return { ...base, title: "Post-payment steps queued again", tone: "amber", detail: "" }
     case "payment_session_reset":

@@ -34,6 +34,7 @@ import {
   rechecksOutletsBeforeSending,
   reminderSkipReason,
   retryDelayMinutes,
+  whatsappReminderSkip,
 } from "./dispatch-plan.ts"
 import type { ReminderOutletState } from "./dispatch-plan.ts"
 import {
@@ -48,11 +49,12 @@ import {
   retryLater,
 } from "./dispatches.ts"
 import type { DispatchRecord } from "./dispatches.ts"
-import { getTemplate } from "./message-templates.ts"
+import { getTemplate, templateForSend } from "./message-templates.ts"
 import type { TemplateKey } from "./message-templates.ts"
 import { buildPublicView, loadPublicInvoice } from "./public-invoice.ts"
 import { loadRenewalSettings } from "./settings.ts"
 import type { RenewalSettings } from "./settings.ts"
+import { termsLimitedByAgreedPrice } from "./term-change.ts"
 
 const log = createLogger("renewal:dispatch")
 
@@ -234,10 +236,30 @@ async function sendOne(
     { recipientName: row.recipientName ?? "there", today: context.today, graceDays: context.settings.graceWindowDays }
   )
 
+  // The `_v3` copy once it is switched on; otherwise the approved `_v2`. A
+  // WhatsApp row queued before the rule existed, or resent by staff, is
+  // checked again here, so an agreed-term invoice is never sent a `_v2` body
+  // offering a term it cannot take.
+  const template = templateForSend(
+    getTemplate(row.dispatchType as TemplateKey),
+    context.settings.whatsappV3TemplatesEnabled
+  )
+  if (row.channel === "whatsapp") {
+    const skip = whatsappReminderSkip({
+      template,
+      v3Enabled: context.settings.whatsappV3TemplatesEnabled,
+      termsLimitedByAgreedPrice: termsLimitedByAgreedPrice(loaded.lineContexts),
+    })
+    if (skip) {
+      await closeDispatch(row.id, "cancelled", skip, db)
+      return { outcome: "cancelled" }
+    }
+  }
+
   const built = buildDispatchPayload({
     dispatchType: row.dispatchType,
     channel: row.channel,
-    template: getTemplate(row.dispatchType as TemplateKey),
+    template,
     variables,
     renewUrl: `${context.baseUrl}/renew/${invoice.renewalToken}`,
     renewalToken: invoice.renewalToken,

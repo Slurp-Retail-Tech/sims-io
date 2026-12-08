@@ -4,6 +4,7 @@ import * as React from "react"
 import { X } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Card,
   CardContent,
@@ -37,6 +38,7 @@ type Settings = {
   maxSessionRetries: number
   receiptPollCeilingSeconds: number
   respondioWhatsappChannelId: string | null
+  whatsappV3TemplatesEnabled: boolean
   bukkuDescriptionFormat: string | null
   bukkuAccountCode: string | null
   bukkuTaxCode: string | null
@@ -143,6 +145,7 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
   const [fieldErrors, setFieldErrors] = React.useState<Record<string, string>>({})
   const [saving, setSaving] = React.useState(false)
   const [toggling, setToggling] = React.useState(false)
+  const [switchingTemplates, setSwitchingTemplates] = React.useState(false)
 
   const load = React.useCallback(async () => {
     setLoading(true)
@@ -211,6 +214,20 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
       showToast("Unable to reach the server. Try again.", "error")
     } finally {
       setToggling(false)
+    }
+  }
+
+  async function toggleV3Templates(next: boolean) {
+    setSwitchingTemplates(true)
+    try {
+      const ok = await patch({ whatsappV3TemplatesEnabled: next })
+      if (ok) {
+        showToast(next ? "Reminders now use the _v3 WhatsApp templates." : "Reminders are back on the _v2 WhatsApp templates.", "success")
+      }
+    } catch {
+      showToast("Unable to reach the server. Try again.", "error")
+    } finally {
+      setSwitchingTemplates(false)
     }
   }
 
@@ -416,6 +433,22 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
                 </span>
               </div>
               {field("respondioWhatsappChannelId", "WhatsApp channel id", "Respond.io channel used for every template send; blank falls back to the environment", { className: "h-8 w-40 shrink-0" })}
+              <label htmlFor="whatsappV3TemplatesEnabled" className="flex items-center justify-between gap-4 border-b pb-2.5">
+                <span className="flex min-w-0 flex-col">
+                  <span className="text-sm">Use the term-neutral WhatsApp reminders (_v3)</span>
+                  <span className="text-muted-foreground text-xs text-pretty">
+                    Turn on only after Meta has approved renewal_reminder_first_v3 and renewal_reminder_second_v3. While
+                    off, the approved _v2 reminders are used, and an invoice whose agreed price covers one term only gets
+                    those two reminders by email only, because _v2 offers a 1-year or 6-month choice.
+                  </span>
+                </span>
+                <Checkbox
+                  id="whatsappV3TemplatesEnabled"
+                  checked={settings.whatsappV3TemplatesEnabled}
+                  disabled={!canManage || switchingTemplates}
+                  onCheckedChange={(checked) => void toggleV3Templates(checked === true)}
+                />
+              </label>
               {field("maxSessionRetries", "Max session retries", "Failed payment session attempts before the renewal PIC is notified", { inputMode: "numeric" })}
             </div>
           </CardContent>

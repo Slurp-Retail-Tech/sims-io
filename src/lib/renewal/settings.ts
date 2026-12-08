@@ -40,6 +40,13 @@ export type RenewalSettings = {
   maxSessionRetries: number
   receiptPollCeilingSeconds: number
   respondioWhatsappChannelId: string | null
+  /**
+   * Send the term-neutral `_v3` WhatsApp reminders instead of the approved
+   * `_v2` ones (migration 048). Off until Meta approves the `_v3` templates.
+   * While off, an invoice whose agreed price limits it to one term gets the
+   * term-offering reminders by email only (`whatsappReminderSkip`).
+   */
+  whatsappV3TemplatesEnabled: boolean
   bukkuDescriptionFormat: string | null
   /** The income account every exported line is booked to, by its Bukku code. */
   bukkuAccountCode: string | null
@@ -96,6 +103,7 @@ export const DEFAULT_RENEWAL_SETTINGS: RenewalSettings = {
   maxSessionRetries: 3,
   receiptPollCeilingSeconds: 90,
   respondioWhatsappChannelId: null,
+  whatsappV3TemplatesEnabled: false,
   bukkuDescriptionFormat: null,
   bukkuAccountCode: null,
   bukkuTaxCode: null,
@@ -131,6 +139,7 @@ type SettingsRow = RowDataPacket & {
   max_session_retries: number
   receipt_poll_ceiling_seconds: number
   respondio_whatsapp_channel_id: string | null
+  whatsapp_v3_templates_enabled: number
   bukku_description_format: string | null
   bukku_account_code: string | null
   bukku_tax_code: string | null
@@ -161,7 +170,7 @@ export async function loadRenewalSettings(
             readiness_window_days, dispatch_enabled,
             send_window_start, send_window_end, session_expiry_minutes,
             max_session_retries, receipt_poll_ceiling_seconds,
-            respondio_whatsapp_channel_id, bukku_description_format,
+            respondio_whatsapp_channel_id, whatsapp_v3_templates_enabled, bukku_description_format,
             bukku_account_code, bukku_tax_code, bukku_classification_code,
             seller_name, seller_registration_no, seller_address, seller_contact,
             payment_term, bank_transfer_remarks, default_sales_agent,
@@ -191,6 +200,7 @@ export async function loadRenewalSettings(
     maxSessionRetries: row.max_session_retries,
     receiptPollCeilingSeconds: row.receipt_poll_ceiling_seconds,
     respondioWhatsappChannelId: row.respondio_whatsapp_channel_id,
+    whatsappV3TemplatesEnabled: Number(row.whatsapp_v3_templates_enabled) === 1,
     bukkuDescriptionFormat: row.bukku_description_format,
     bukkuAccountCode: row.bukku_account_code,
     bukkuTaxCode: row.bukku_tax_code,
@@ -244,6 +254,7 @@ export async function saveRenewalSettings(
     ["maxSessionRetries", "max_session_retries", (value: number) => value],
     ["receiptPollCeilingSeconds", "receipt_poll_ceiling_seconds", (value: number) => value],
     ["respondioWhatsappChannelId", "respondio_whatsapp_channel_id", (value: string | null) => value],
+    ["whatsappV3TemplatesEnabled", "whatsapp_v3_templates_enabled", (value: boolean) => (value ? 1 : 0)],
     ["bukkuDescriptionFormat", "bukku_description_format", (value: string | null) => value],
     ["bukkuAccountCode", "bukku_account_code", (value: string | null) => value],
     ["bukkuTaxCode", "bukku_tax_code", (value: string | null) => value],

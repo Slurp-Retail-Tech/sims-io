@@ -203,3 +203,19 @@ test("refuses a POS closed-status list it cannot store", () => {
     assert.equal(!result.ok && result.errors[0].field, "posClosedStatuses")
   }
 })
+
+test("the _v3 template switch takes on or off and nothing else", () => {
+  assert.deepEqual(validateSettingsPatch({ whatsappV3TemplatesEnabled: true }), {
+    ok: true,
+    patch: { whatsappV3TemplatesEnabled: true },
+  })
+  assert.deepEqual(validateSettingsPatch({ whatsappV3TemplatesEnabled: false }), {
+    ok: true,
+    patch: { whatsappV3TemplatesEnabled: false },
+  })
+  for (const value of ["true", 1, null]) {
+    const result = validateSettingsPatch({ whatsappV3TemplatesEnabled: value })
+    assert.equal(result.ok, false)
+    assert.deepEqual(result.ok ? null : result.errors, [{ field: "whatsappV3TemplatesEnabled", message: "On or off." }])
+  }
+})

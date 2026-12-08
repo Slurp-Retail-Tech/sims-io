@@ -131,6 +131,52 @@ export function planDispatches(
   return planned
 }
 
+/** The note recorded when a WhatsApp reminder is not sent for this reason. */
+export const WHATSAPP_TERM_SKIP_NOTE = "WhatsApp skipped: approved template offers a term this outlet cannot take"
+
+/**
+ * Why a WhatsApp message must not be sent with its approved template, or null
+ * to send it.
+ *
+ * The approved `_v2` reminder bodies offer "a 1-year or 6-month term" (first)
+ * or quote "the 1-year term" (second). For an invoice whose agreed price
+ * limits it to one term that is untrue, and the body cannot be changed without
+ * Meta approving a new template. Until the term-neutral `_v3` templates are
+ * switched on (`whatsappV3TemplatesEnabled`), such an invoice gets those
+ * reminders by email only. Templates whose approved body names no term choice
+ * (the final reminder, the receipt) and catalog-priced invoices are unchanged.
+ */
+export function whatsappReminderSkip(input: {
+  template: { whatsappOffersTermChoice: boolean; whatsappV3: unknown }
+  v3Enabled: boolean
+  termsLimitedByAgreedPrice: boolean
+}): string | null {
+  if (!input.template.whatsappOffersTermChoice || !input.termsLimitedByAgreedPrice) {
+    return null
+  }
+  if (input.v3Enabled && input.template.whatsappV3) {
+    return null
+  }
+  return WHATSAPP_TERM_SKIP_NOTE
+}
+
+/**
+ * Drop the WhatsApp rows from a plan when `skipReason` is set. No row is
+ * queued for them; the caller records what was skipped.
+ */
+export function dropWhatsapp(
+  planned: readonly PlannedDispatch[],
+  skipReason: string | null
+): { planned: PlannedDispatch[]; skipped: PlannedDispatch[] } {
+  if (!skipReason) {
+    return { planned: [...planned], skipped: [] }
+  }
+  return {
+    planned: planned.filter((row) => row.channel !== "whatsapp"),
+    skipped: planned.filter((row) => row.channel === "whatsapp"),
+  }
+}
+
 /** Minutes before the next attempt, after `attempts` have failed. */
 export function retryDelayMinutes(attempts: number): number {
   const delays = [5, 30, 120]

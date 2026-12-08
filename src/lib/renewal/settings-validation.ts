@@ -31,6 +31,7 @@ export type SettingsPatchInput = {
   maxSessionRetries?: unknown
   receiptPollCeilingSeconds?: unknown
   respondioWhatsappChannelId?: unknown
+  whatsappV3TemplatesEnabled?: unknown
   bukkuDescriptionFormat?: unknown
   bukkuAccountCode?: unknown
   bukkuTaxCode?: unknown
@@ -65,6 +66,7 @@ export type SettingsPatch = {
   maxSessionRetries?: number
   receiptPollCeilingSeconds?: number
   respondioWhatsappChannelId?: string | null
+  whatsappV3TemplatesEnabled?: boolean
   bukkuDescriptionFormat?: string | null
   bukkuAccountCode?: string | null
   bukkuTaxCode?: string | null
@@ -270,6 +272,14 @@ export function validateSettingsPatch(
       patch.dispatchEnabled = input.dispatchEnabled
     } else {
       errors.push({ field: "dispatchEnabled", message: "On or off." })
+    }
+  }
+
+  if (input.whatsappV3TemplatesEnabled !== undefined) {
+    if (typeof input.whatsappV3TemplatesEnabled === "boolean") {
+      patch.whatsappV3TemplatesEnabled = input.whatsappV3TemplatesEnabled
+    } else {
+      errors.push({ field: "whatsappV3TemplatesEnabled", message: "On or off." })
     }
   }
 

@@ -1635,6 +1635,29 @@ submitted to Meta: `renewal_reminder_first_v2` still says "choose a 1-year or
 6-month term" and the second says "{totalAnnual} at the 1-year term", so they
 need a resubmitted template before dispatch reaches an agreed-term outlet.
 
+**Term-neutral WhatsApp reminders (4.49.7).** Each template in
+`message-templates.ts` records `whatsappOffersTermChoice` (true for
+`reminder_first` and `reminder_second` only; the final reminder names no term
+and the receipt states the paid term) and, for those two, a `whatsappV3`
+copy: `renewal_reminder_first_v3` and `renewal_reminder_second_v3`, same
+variable count and button, no term offered (the second's seventh value is the
+invoice's own total, `{totalCurrent}`, instead of `{totalAnnual}`). Migration
+048 adds `renewal_settings.whatsapp_v3_templates_enabled` (default 0), shown on
+Renewal Settings as "Use the term-neutral WhatsApp reminders (_v3)";
+`templateForSend` swaps in the `_v3` name, body and button when it is on.
+While it is off, `whatsappReminderSkip` (`dispatch-plan.ts`, pure) refuses the
+WhatsApp rows of a term-offering reminder on an invoice where any line's
+agreed price covers one term only (`termsLimitedByAgreedPrice`, from
+`agreedTerms`); a catalog-only invoice is never skipped, whatever its plan's
+catalog terms. `queueRenewalMessages` drops those rows before enqueueing
+(`dropWhatsapp`), queues the email rows, logs the note "WhatsApp skipped:
+approved template offers a term this outlet cannot take" and records a
+`whatsapp_reminder_skipped` invoice event (recipients, email rows queued,
+reason) shown on the invoice timeline. The sender applies the same rule at
+send time, so a WhatsApp row queued earlier or resent is closed `cancelled`
+with that note. A recipient with WhatsApp only gets no first or second
+reminder on such an invoice; the timeline event says so when nobody has email.
+
 **Overview funnel stages.** `overviewFunnelStagesSql` (`metrics.ts`) filters
 raised, opened, reminded and sessions by the same raised set
 (`NOT_RAISED_STATUSES`) Analytics uses, so no later stage can exceed raised.

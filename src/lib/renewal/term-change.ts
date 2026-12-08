@@ -32,6 +32,7 @@ import { payabilityOf } from "./public-invoice-rules.ts"
 import {
   availableTerms,
   agreedTermRefusal,
+  agreedTerms,
   resolvePriceForLine,
   TERM_MONTHS,
 } from "./plan-resolution.ts"
@@ -297,4 +298,13 @@ export function termOptionsForInvoice(
     const refusal = decision.kind === "refuse" ? decision.reason : "term_unavailable"
     return { term, current: false, refusal, totalMinor: null }
   })
+}
+
+/**
+ * Whether any line's agreed price limits the invoice to one term: its
+ * assignment carries an agreed price on one term only (`agreedTerms`).
+ * Catalog-priced lines and agreed prices on both terms do not.
+ */
+export function termsLimitedByAgreedPrice(lines: readonly LineContext[]): boolean {
+  return lines.some((line) => agreedTerms(line.assignment).length === 1)
 }

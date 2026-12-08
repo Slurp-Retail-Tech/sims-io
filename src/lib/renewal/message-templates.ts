@@ -75,11 +75,31 @@ export type MessageTemplate = {
   whatsappBody: string | null
   whatsappButton: string | null
   whatsappNote: string
+  /**
+   * True when the approved WhatsApp body offers the merchant a choice of
+   * 1 year or 6 months, or quotes the 1-year term. Such a body is wrong for an
+   * invoice whose agreed price limits it to one term (see `whatsappReminderSkip`).
+   */
+  whatsappOffersTermChoice: boolean
+  /**
+   * The term-neutral replacement submitted to Meta as a new template: same
+   * variables in the same order, same button. Used instead of the approved
+   * body once `whatsappV3TemplatesEnabled` is on. Null where the approved body
+   * names no term choice.
+   */
+  whatsappV3: WhatsappCopy | null
   emailSubject: string
   emailBody: string
   emailNote: string
   /** Whether the email carries the receipt and tax invoice PDFs. */
   emailAttachments: boolean
+}
+
+/** A WhatsApp template as submitted to Meta. */
+export type WhatsappCopy = {
+  template: string
+  body: string
+  button: string
 }
 
 const outlets = (count: number) => (count === 1 ? "1 outlet" : `${count} outlets`)
@@ -93,6 +113,12 @@ export const MESSAGE_TEMPLATES: readonly MessageTemplate[] = [
       "Dear Valued Merchant,\n\n{companyName}'s Slurp licence for {outletCount} expires on {expiryDate}, {daysToExpiry} days from today.\n\nYour {documentLabel} {invoiceNumber} is ready. You can review it, choose a 1-year or 6-month term, and pay online.",
     whatsappButton: "View and renew",
     whatsappNote: "Sent at T-15 to the renewal PIC and every CC contact with WhatsApp enabled.",
+    whatsappOffersTermChoice: true,
+    whatsappV3: {
+      template: "renewal_reminder_first_v3",
+      body: "Dear Valued Merchant,\n\n{companyName}'s Slurp licence for {outletCount} expires on {expiryDate}, {daysToExpiry} days from today.\n\nYour {documentLabel} {invoiceNumber} is ready. You can review it and pay online.",
+      button: "View and renew",
+    },
     emailSubject: "Renewal due in {daysToExpiry} days: {companyName} ({outletCount})",
     emailBody:
       "Dear Valued Merchant,\n\n{companyName}'s Slurp licence for {outletCount} expires on {expiryDate}.\n\n{documentLabelCapital} {invoiceNumber} totals {totalCurrent} for {term}.{termSwitchSentence} Opening the link shows the new expiry date, lets you print the {documentLabel}, and lets you pay by card or FPX.\n\nSlurp Renewals",
@@ -107,6 +133,14 @@ export const MESSAGE_TEMPLATES: readonly MessageTemplate[] = [
       "Dear Valued Merchant,\n\nA reminder that {companyName}'s licence for {outletCount} expires on {expiryDate}, {daysToExpiry} days away.\n\n{documentLabelCapital} {invoiceNumber} · {totalAnnual} at the 1-year term.",
     whatsappButton: "View and renew",
     whatsappNote: "Sent at T-5 against the same invoice created at T-15. No new number.",
+    whatsappOffersTermChoice: true,
+    whatsappV3: {
+      template: "renewal_reminder_second_v3",
+      // Same seven variables in the same order; the amount is the invoice's
+      // own total on its term, not the 1-year price.
+      body: "Dear Valued Merchant,\n\nA reminder that {companyName}'s licence for {outletCount} expires on {expiryDate}, {daysToExpiry} days away.\n\n{documentLabelCapital} {invoiceNumber} · {totalCurrent} to renew.",
+      button: "View and renew",
+    },
     emailSubject: "Renewal due in {daysToExpiry} days: {companyName} ({outletCount})",
     emailBody:
       "Dear Valued Merchant,\n\n{companyName}'s licence for {outletCount} expires on {expiryDate}, in {daysToExpiry} days.\n\n{documentLabelCapital} {invoiceNumber} is still open at {totalCurrent} for {term}{otherTermClause}.\n\nSlurp Renewals",
@@ -121,6 +155,9 @@ export const MESSAGE_TEMPLATES: readonly MessageTemplate[] = [
       "Dear Valued Merchant,\n\n{companyName}'s licence for {outletCount} expires tomorrow, {expiryDate}.\n\nRenewing today keeps every outlet running without interruption.",
     whatsappButton: "Renew now",
     whatsappNote: "The last message in the cadence. There is no post-expiry chase.",
+    // Names no term: unchanged for every invoice.
+    whatsappOffersTermChoice: false,
+    whatsappV3: null,
     emailSubject: "Renewal due tomorrow: {companyName} ({outletCount})",
     emailBody:
       "Dear Valued Merchant,\n\n{companyName}'s licence for {outletCount} expires tomorrow, {expiryDate}.\n\n{documentLabelCapital} {invoiceNumber} · {totalCurrent} for {term}. The renewal link stays payable for {graceDays} days after expiry, and a payment inside that window still extends from {expiryDate}.\n\nSlurp Renewals",
@@ -135,6 +172,9 @@ export const MESSAGE_TEMPLATES: readonly MessageTemplate[] = [
       "Dear Valued Merchant,\n\nPayment received. Thank you.\n\n{companyName} · {outletCount} renewed for {term}.\nAmount: {amountPaid}\nNew expiry: {newExpiryDate}\n\nYour receipt and tax invoice are ready.",
     whatsappButton: "View receipt",
     whatsappNote: "Sent on confirmed payment to the PIC and CC contacts, carrying a link to the receipt page.",
+    // States the term that was paid ({term}); offers no choice.
+    whatsappOffersTermChoice: false,
+    whatsappV3: null,
     emailSubject: "Payment received: {companyName} renewal",
     emailBody:
       "Dear Valued Merchant,\n\nWe have received {amountPaid} for {companyName}'s renewal. {outletCountCapital} now valid until {newExpiryDate}.\n\nThe receipt and tax invoice are on the receipt page, and were emailed to the address entered at payment.\n\nSlurp Renewals",
@@ -148,6 +188,8 @@ export const MESSAGE_TEMPLATES: readonly MessageTemplate[] = [
     whatsappBody: null,
     whatsappButton: null,
     whatsappNote: "Email only. It carries the PDFs to whoever paid, who may not be a WhatsApp contact at all.",
+    whatsappOffersTermChoice: false,
+    whatsappV3: null,
     emailSubject: "Your receipt and tax invoice: {companyName}",
     emailBody:
       "Dear Valued Merchant,\n\nThank you for your payment of {amountPaid}.\n\nAttached are the receipt and the tax invoice {taxInvoiceNumber} for {companyName}, covering {outletCount} for the period {periodStart} to {periodEnd}.\n\nSlurp Renewals",
@@ -162,6 +204,25 @@ export function getTemplate(key: TemplateKey): MessageTemplate {
     throw new Error(`Unknown message template: ${key}`)
   }
   return template
+}
+
+/**
+ * The template as it is sent: with the term-neutral `_v3` WhatsApp copy in
+ * place of the approved one when `useV3` is on and a `_v3` exists. Email copy
+ * is the same either way.
+ */
+export function templateForSend(template: MessageTemplate, useV3: boolean): MessageTemplate {
+  if (!useV3 || !template.whatsappV3) {
+    return template
+  }
+  return {
+    ...template,
+    whatsappTemplate: template.whatsappV3.template,
+    whatsappBody: template.whatsappV3.body,
+    whatsappButton: template.whatsappV3.button,
+    // The `_v3` copy offers no term.
+    whatsappOffersTermChoice: false,
+  }
 }
 
 /**

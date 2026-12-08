@@ -2,7 +2,14 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import type { AssignmentRecord, PlanRecord } from "./plan-resolution.ts"
-import { agreedTermLine, availableTermsForInvoice, decideTermChange, repriceInvoiceForTerm, termOptionsForInvoice } from "./term-change.ts"
+import {
+  agreedTermLine,
+  availableTermsForInvoice,
+  decideTermChange,
+  repriceInvoiceForTerm,
+  termOptionsForInvoice,
+  termsLimitedByAgreedPrice,
+} from "./term-change.ts"
 import type { LineContext } from "./term-change.ts"
 
 const plan: PlanRecord = {
@@ -381,4 +388,14 @@ test("the staff term options offer only the terms the switch would accept", () =
     termOptionsForInvoice({ ...base, lines: [line({ plan: annualOnly })] })[1].refusal,
     "term_unavailable"
   )
+})
+
+test("an invoice is limited by an agreed price when any line's agreed price covers one term", () => {
+  assert.equal(termsLimitedByAgreedPrice([line()]), false, "catalog price")
+  assert.equal(termsLimitedByAgreedPrice([line({ plan: annualOnly })]), false, "catalog annual-only plan is not an agreed price")
+  const yearly: AssignmentRecord = { ...assignment, overridePriceAnnuallyMinor: 110000 }
+  const both: AssignmentRecord = { ...assignment, overridePriceAnnuallyMinor: 110000, overridePriceBiAnnuallyMinor: 65000 }
+  assert.equal(termsLimitedByAgreedPrice([line(), line({ itemId: "101", assignment: yearly })]), true)
+  assert.equal(termsLimitedByAgreedPrice([line({ assignment: both })]), false, "both terms agreed")
+  assert.equal(termsLimitedByAgreedPrice([]), false)
 })
