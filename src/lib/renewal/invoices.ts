@@ -14,15 +14,23 @@
 import getPool, { withTransaction, type Queryable } from "../db.ts"
 import type { ResultSetHeader, RowDataPacket } from "mysql2/promise"
 
+import { createLogger } from "../logger.ts"
 import { parseBillToSnapshot } from "./bill-to.ts"
 import type { IssuedAs } from "./document-content.ts"
 import type { BillToSnapshot } from "./bill-to.ts"
-import { billToSnapshotFor } from "./billing-profiles.ts"
+import { billToSnapshotFor, salesAgentForFranchise } from "./billing-profiles.ts"
+import { buildDocumentMetaSnapshot, parseDocumentMetaSnapshot } from "./document-meta.ts"
+import type { DocumentMetaSnapshot } from "./document-meta.ts"
 import { parseAmountToMinor } from "./money.ts"
 import { allocateInvoiceNumber, mintRenewalToken } from "./numbering.ts"
 import type { InvoiceDraft } from "./invoice-build.ts"
+import { resolveGroupRenewalPic, resolveRenewalPic } from "./pic-resolution.ts"
 import type { BillingTerm } from "./plan-resolution.ts"
+import { loadRenewalDirectory } from "./renewal-contacts.ts"
+import { loadRenewalSettings } from "./settings.ts"
 import type { StaleProformaRow } from "./stale-proforma.ts"
+
+const log = createLogger("renewal:invoices")
 
 export type InvoiceStatus =
   | "draft"
@@ -53,6 +61,11 @@ export type InvoiceRecord = {
   companyName: string | null
   /** The billing profile printed under Bill To; null before profiles, or without one. */
   billTo: BillToSnapshot | null
+  /**
+   * The heading facts snapshotted at issue; null on rows issued before the
+   * column existed, which render from the live values.
+   */
+  documentMeta: DocumentMetaSnapshot | null
   groupKey: string
   isGrouped: boolean
   contactId: string | null
@@ -104,6 +117,7 @@ type InvoiceRow = RowDataPacket & {
   franchise_id: string
   company_name: string | null
   bill_to_json: unknown
+  document_meta_json: unknown
   group_key: string
   is_grouped: number
   contact_id: string | null
@@ -142,7 +156,7 @@ type InvoiceRow = RowDataPacket & {
 
 const INVOICE_SELECT = `
   SELECT i.id, i.invoice_number, i.document_type, i.issued_as, i.po_number, i.parent_invoice_id, i.franchise_id,
-         i.company_name, i.bill_to_json, i.group_key, i.is_grouped, i.contact_id, i.billing_plan_selected,
+         i.company_name, i.bill_to_json, i.document_meta_json, i.group_key, i.is_grouped, i.contact_id, i.billing_plan_selected,
          i.term_months, i.period_start, i.period_end, i.issue_date, i.due_date,
          i.currency_code, i.subtotal_amount, i.adjustment_amount, i.tax_rate, i.tax_amount,
          i.total_amount, i.payment_email, i.status, i.renewal_token, i.pdf_object_key,
@@ -192,18 +206,23 @@ export async function createProformaForGroup(input: {
         issueDate
       )
       const renewalToken = mintRenewalToken()
-      // Bill To as the franchise's profile stands now; it follows later edits
-      // only while the proforma is open (see refreshOpenDocuments).
-      const billTo = await billToSnapshotFor(draft.franchiseId, connection)
+      // Bill To as the franchise's profile stands now, with the renewal PIC
+      // snapshotted into it: the merchant's contact at issue time is the one
+      // the document names, whatever the Contacts page says later.
+      const billTo = await billToSnapshotWithPic(draft, connection)
+      // The heading and meta facts as they stand now: a later settings or
+      // merchant change must not rewrite a document the merchant holds.
+      const documentMeta = await documentMetaSnapshotFor(draft.franchiseId, connection)
 
       const [result] = await connection.query<ResultSetHeader>(
         `INSERT INTO renewal_invoices
-           (invoice_number, document_type, issued_as, po_number, franchise_id, company_name, bill_to_json, group_key,
+           (invoice_number, document_type, issued_as, po_number, franchise_id, company_name, bill_to_json,
+            document_meta_json, group_key,
             is_grouped, contact_id, billing_plan_selected, term_months,
             period_start, period_end, issue_date, due_date, currency_code,
             subtotal_amount, adjustment_amount, tax_rate, tax_amount,
             total_amount, status, renewal_token, excluded_outlets_json)
-         VALUES (?, 'proforma', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'MYR',
+         VALUES (?, 'proforma', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'MYR',
                  ?, ?, ?, ?, ?, 'draft', ?, ?)`,
         [
           invoiceNumber,
@@ -212,6 +231,7 @@ export async function createProformaForGroup(input: {
           draft.franchiseId,
           companyName,
           billTo ? JSON.stringify(billTo) : null,
+          JSON.stringify(documentMeta),
           draft.groupKey,
           draft.isGrouped ? 1 : 0,
           contactId,
@@ -271,21 +291,140 @@ export async function defaultDocumentFor(franchiseId: string, db: Queryable = ge
   return (rows[0] as { default_document?: IssuedAs } | undefined)?.default_document === "quotation" ? "quotation" : "proforma"
 }
 
+/**
+ * The heading facts snapshotted onto the invoice at issue: the franchise name
+ * the heading prints, and the payment term, sales agent and bank transfer
+ * remarks the document carries.
+ */
+async function documentMetaSnapshotFor(
+  franchiseId: string,
+  connection: Parameters<Parameters<typeof withTransaction>[0]>[0]
+): Promise<DocumentMetaSnapshot> {
+  const settings = await loadRenewalSettings(connection)
+  const [franchiseName, salesAgent] = await Promise.all([
+    franchiseNameFor(franchiseId, connection),
+    salesAgentForFranchise(franchiseId, settings.defaultSalesAgent, connection),
+  ])
+  return buildDocumentMetaSnapshot({
+    franchiseName,
+    paymentTerm: settings.paymentTerm,
+    salesAgent,
+    bankTransferRemarks: settings.bankTransferRemarks,
+  })
+}
+
+/**
+ * Bill To as it is snapshotted onto the document: the franchise's billing
+ * profile, plus the renewal PIC's name and phone.
+ *
+ * The PIC is resolved now rather than at print time so an issued document
+ * keeps the person it was addressed to. A document with neither a profile nor
+ * a PIC carries nothing, as before.
+ */
+async function billToSnapshotWithPic(
+  draft: InvoiceDraft,
+  connection: Parameters<Parameters<typeof withTransaction>[0]>[0]
+): Promise<BillToSnapshot | null> {
+  const [profile, directory] = await Promise.all([
+    billToSnapshotFor(draft.franchiseId, connection),
+    loadRenewalDirectory(draft.franchiseId, connection),
+  ])
+
+  const outletIds = draft.lines.map((line) => line.outletId)
+  const resolution = draft.isGrouped
+    ? resolveGroupRenewalPic(directory.mappings, directory.contacts, outletIds)
+    : resolveRenewalPic(directory.mappings, directory.contacts, outletIds[0] ?? "")
+  const pic =
+    resolution.status === "resolved" || resolution.status === "unreachable_renewal_pic"
+      ? resolution.pic
+      : null
+  // The recipient carries no phone; the contact behind it does, as entered.
+  const contact = pic ? directory.contacts.get(pic.contactId) : undefined
+  const picName = pic?.name.trim() || null
+  const picPhone = contact?.primaryPhone?.trim() || null
+
+  if (!profile && !picName && !picPhone) {
+    return null
+  }
+
+  return {
+    bukkuContactCode: profile?.bukkuContactCode ?? null,
+    legalName: profile?.legalName ?? null,
+    regNoType: profile?.regNoType ?? null,
+    registrationNo: profile?.registrationNo ?? null,
+    oldRegistrationNo: profile?.oldRegistrationNo ?? null,
+    tin: profile?.tin ?? null,
+    sstNo: profile?.sstNo ?? null,
+    street: profile?.street ?? null,
+    city: profile?.city ?? null,
+    state: profile?.state ?? null,
+    postcode: profile?.postcode ?? null,
+    country: profile?.country ?? null,
+    picName,
+    picPhone,
+  }
+}
+
+/**
+ * The outlet addresses to snapshot on the lines, by `outlet_subscriptions` id.
+ *
+ * `outlet_subscriptions.ship_to_address` arrives in migration 045. Read
+ * defensively: in an environment still on the older shape the documents issue
+ * without an address rather than not at all. Said once, so a nightly run over
+ * a thousand outlets does not fill the log with the same line.
+ */
+let missingShipToColumnWarned = false
+
+async function shipToAddressesFor(
+  connection: Parameters<Parameters<typeof withTransaction>[0]>[0],
+  subscriptionIds: readonly string[]
+): Promise<Map<string, string | null>> {
+  const addresses = new Map<string, string | null>()
+  if (subscriptionIds.length === 0) {
+    return addresses
+  }
+  try {
+    const [rows] = await connection.query<RowDataPacket[]>(
+      `SELECT id, ship_to_address FROM outlet_subscriptions WHERE id IN (?)`,
+      [[...subscriptionIds]]
+    )
+    for (const row of rows as Array<{ id: string | number; ship_to_address: string | null }>) {
+      addresses.set(String(row.id), row.ship_to_address)
+    }
+  } catch (error) {
+    if (!isMissingColumn(error)) {
+      throw error
+    }
+    if (!missingShipToColumnWarned) {
+      missingShipToColumnWarned = true
+      log.warn("outlet_subscriptions.ship_to_address is missing; documents issue without a Ship To address", {
+        migration: "045",
+      })
+    }
+  }
+  return addresses
+}
+
 async function insertItems(
   connection: Parameters<Parameters<typeof withTransaction>[0]>[0],
   invoiceId: string,
   draft: InvoiceDraft,
   taxRatePercent: number
 ): Promise<void> {
+  const subscriptionIds = draft.lines
+    .map((line) => line.outletSubscriptionId)
+    .filter((id): id is string => Boolean(id))
+  const shipToAddresses = await shipToAddressesFor(connection, subscriptionIds)
+
   let sortOrder = 0
   for (const item of draft.lines) {
     await connection.query<ResultSetHeader>(
       `INSERT INTO renewal_invoice_items
          (invoice_id, outlet_subscription_id, franchise_id, outlet_id, central_id,
-          outlet_name, plan_id, assignment_id, license_plan, billing_plan,
+          outlet_name, ship_to_address, plan_id, assignment_id, license_plan, billing_plan,
           catalog_amount, effective_amount, adjustment_amount, price_source,
           line_amount, tax_rate, previous_valid_until, sort_order)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         invoiceId,
         item.outletSubscriptionId,
@@ -293,6 +432,7 @@ async function insertItems(
         item.outletId,
         item.centralId,
         item.outletName,
+        shipToAddresses.get(item.outletSubscriptionId) ?? null,
         item.planId,
         item.assignmentId,
         item.licensePlan,
@@ -510,6 +650,8 @@ export type InvoiceItemRecord = {
   outletId: string
   centralId: string | null
   outletName: string | null
+  /** The outlet address as it was when the document was issued; null omits it. */
+  shipToAddress: string | null
   planId: string | null
   assignmentId: string | null
   licensePlan: string | null
@@ -529,7 +671,7 @@ export async function loadInvoiceItems(
 ): Promise<InvoiceItemRecord[]> {
   const [rows] = await db.query<RowDataPacket[]>(
     `SELECT id, outlet_subscription_id, outlet_id, central_id, outlet_name,
-            plan_id, assignment_id, license_plan, billing_plan,
+            ship_to_address, plan_id, assignment_id, license_plan, billing_plan,
             catalog_amount, effective_amount, adjustment_amount, price_source,
             cycle_override_amount, previous_valid_until, new_valid_until
        FROM renewal_invoice_items
@@ -545,6 +687,7 @@ export async function loadInvoiceItems(
     outletId: String(row.outlet_id),
     centralId: row.central_id,
     outletName: row.outlet_name,
+    shipToAddress: row.ship_to_address,
     planId: row.plan_id ? String(row.plan_id) : null,
     assignmentId: row.assignment_id ? String(row.assignment_id) : null,
     licensePlan: row.license_plan,
@@ -639,6 +782,7 @@ function mapInvoice(row: InvoiceRow): InvoiceRecord {
     franchiseId: row.franchise_id,
     companyName: row.company_name,
     billTo: parseBillToSnapshot(row.bill_to_json),
+    documentMeta: parseDocumentMetaSnapshot(row.document_meta_json),
     groupKey: row.group_key,
     isGrouped: row.is_grouped === 1,
     contactId: row.contact_id ? String(row.contact_id) : null,
@@ -692,4 +836,31 @@ function isDuplicateKey(error: unknown): boolean {
     "code" in error &&
     (error as { code?: string }).code === "ER_DUP_ENTRY"
   )
+}
+
+/** A column this build expects but the database does not have yet. */
+function isMissingColumn(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: string }).code === "ER_BAD_FIELD_ERROR"
+  )
+}
+
+/**
+ * The franchise's brand name from the POS merchant record, which the document
+ * heading prints: `merchants.name`, not the legal company name (that is
+ * `$.company`, and it belongs under Bill To).
+ */
+export async function franchiseNameFor(
+  franchiseId: string,
+  db: Queryable = getPool()
+): Promise<string | null> {
+  const [rows] = await db.query<RowDataPacket[]>(
+    `SELECT name FROM merchants WHERE external_id = ? OR fid = ? ORDER BY id ASC LIMIT 1`,
+    [franchiseId, franchiseId]
+  )
+  const name = (rows[0] as { name?: string | null } | undefined)?.name?.trim()
+  return name && name.length > 0 ? name : null
 }

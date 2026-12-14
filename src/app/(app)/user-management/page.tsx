@@ -79,7 +79,10 @@ const pageAccessGroups: PageAccessGroup[] = [
       { label: "Renewal List", value: "/renewal-retention/renewal-due" },
       { label: "Analytics", value: "/renewal-retention/analytics" },
       { label: "Plan Catalog", value: "/renewal-retention/plans" },
-      { label: "Plan Catalog — manage", value: "/renewal-retention/plans/manage" },
+      {
+        label: "Plan Catalog — manage (also opens Renewal Import)",
+        value: "/renewal-retention/plans/manage",
+      },
       {
         label: "Plan Catalog — approve price overrides",
         value: "/renewal-retention/plans/approve-override",

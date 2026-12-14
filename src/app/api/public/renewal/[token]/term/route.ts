@@ -3,16 +3,13 @@ import { z } from "zod"
 
 import { errorResponse, serverError } from "@/lib/api-errors"
 import { withRequestContext } from "@/lib/api-request-context"
-import { setInvoiceStatus } from "@/lib/renewal/invoices"
-import { supersedeOpenSessions } from "@/lib/renewal/payment-sessions"
-import {
-  applyTermChange,
-  loadPublicInvoice,
-  recordLinkEvent,
-} from "@/lib/renewal/public-invoice"
+import { loadPublicInvoice, recordLinkEvent } from "@/lib/renewal/public-invoice"
+import { changeInvoiceTerm } from "@/lib/renewal/term-change-actions"
+import { agreedTermOnlyMessage } from "@/lib/renewal/term-wording"
+import type { TermChangeResult } from "@/lib/renewal/term-change-actions"
 import { parseJsonBody } from "@/lib/validation"
 
-import { guardPublicRequest, paymentStateFor, viewFor } from "../helpers"
+import { guardPublicRequest, viewFor } from "../helpers"
 
 export const dynamic = "force-dynamic"
 export const runtime = "nodejs"
@@ -23,23 +20,27 @@ const bodySchema = z.object({
   term: z.enum(["annually", "bi_annually"]),
 })
 
-const REASONS: Record<string, { status: number; message: string }> = {
+const REASONS: Record<
+  Extract<TermChangeResult, { ok: false }>["reason"],
+  { status: number; message: string }
+> = {
   not_payable: { status: 409, message: "This invoice can no longer be changed." },
   term_unavailable: { status: 400, message: "That term is not available for this renewal." },
+  // Replaced by `agreedTermOnlyMessage` below, which names the term.
+  agreed_term_only: { status: 400, message: "That term is not available for this renewal." },
   requires_approval: {
     status: 409,
     message: "That term needs a price review before it can be offered. Please contact us.",
   },
   no_plan: { status: 409, message: "This renewal cannot be repriced. Please contact us." },
-  payment_in_progress: { status: 409, message: "A payment is in progress for this invoice." },
-  unchanged: { status: 200, message: "" },
 }
 
 /**
  * POST — switch the invoice to a different term.
  *
- * An open payment session holds the old amount at the gateway, so it is
- * superseded first. The gateway's copy simply expires; nothing was charged.
+ * An open payment session holds the old amount at the gateway, so a change
+ * that will apply supersedes it. The gateway's copy simply expires; nothing
+ * was charged. A refused term changes nothing.
  * The response is the whole refreshed view, so the page needs no second call.
  */
 export const POST = withRequestContext(
@@ -61,32 +62,24 @@ async function handlePost(request: NextRequest, context: RouteContext): Promise<
   }
 
   try {
-    const { live } = await paymentStateFor(loaded)
-    if (live) {
-      await supersedeOpenSessions(loaded.invoice.id)
-      // Nothing is pending at the gateway any more; the invoice goes back to
-      // being an issued document until the merchant clicks Pay again.
-      if (loaded.invoice.status === "payment_pending") {
-        await setInvoiceStatus(
-          loaded.invoice.id,
-          "issued",
-          null,
-          "Payment session superseded by a term change"
-        )
-      }
-    }
-
-    const outcome = await applyTermChange(loaded, body.data.term, {
-      hasOpenSession: false,
+    // Decided in full first: only a change that will be written supersedes
+    // the live session and puts a pending invoice back to issued. A refused
+    // term leaves the merchant's payment exactly where it was.
+    const outcome = await changeInvoiceTerm(loaded, body.data.term, {
       actor: isStaff ? "staff" : "merchant",
+      reopenReason: "Payment session superseded by a term change",
     })
 
-    if (!outcome.ok && outcome.reason !== "unchanged") {
+    if (!outcome.ok) {
       const mapped = REASONS[outcome.reason]
-      return errorResponse(mapped.message, mapped.status)
+      const message =
+        outcome.reason === "agreed_term_only"
+          ? agreedTermOnlyMessage(body.data.term, loaded.items.length > 1 ? "renewal" : "outlet")
+          : mapped.message
+      return errorResponse(message, mapped.status)
     }
 
-    if (outcome.ok && !isStaff) {
+    if (outcome.changed && !isStaff) {
       await recordLinkEvent(loaded.invoice.id, "term_changed", {
         ip,
         userAgent,

@@ -17,7 +17,7 @@ import type { RowDataPacket } from "mysql2/promise"
 import { listOpenActions } from "./actions-required.ts"
 import { addDays, daysBetween } from "./invoice-build.ts"
 import { listAssignments, listPlans } from "./plans.ts"
-import { resolvePlanForOutlet, resolvePriceForLine } from "./plan-resolution.ts"
+import { chooseInvoiceTerm, resolvePlanForOutlet, resolvePriceForLine } from "./plan-resolution.ts"
 import type { AssignmentRecord, PlanRecord } from "./plan-resolution.ts"
 import { resolveRenewalPic } from "./pic-resolution.ts"
 import { invoicesWithSentReminder } from "./dispatches.ts"
@@ -223,7 +223,8 @@ export async function loadRenewalList(
           const price = resolvePriceForLine({
             plan,
             assignment: planResolution.assignment,
-            term: planResolution.assignment.defaultBillingPlan ?? settings.defaultBillingPlan,
+            // The term the cycle will invoice on: one the agreed price covers.
+            term: chooseInvoiceTerm(planResolution.assignment, settings.defaultBillingPlan).term,
             thresholdPercent: settings.overrideVarianceThresholdPct,
           })
           if (price.status === "resolved") {

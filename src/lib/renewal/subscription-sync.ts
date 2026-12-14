@@ -24,10 +24,85 @@
  * Identity fields -- names, status, central id -- are always refreshed from
  * POS. SIMS has no claim on those.
  *
+ * `is_active` follows the POS status only where staff have opted in
+ * (migration 046). `renewal_settings.pos_closed_statuses` lists the POS
+ * statuses that mean an outlet has closed for good; it is empty by default,
+ * so out of the box the sync never switches anything off. An outlet POS
+ * reports with a listed status is switched off, recorded as
+ * `activity_set_by = 'pos'`, and switched back on when POS stops reporting a
+ * listed status. Once a person sets `is_active` either way
+ * (`activity_set_by = 'staff'`) the sync never touches it again, and a row
+ * nobody marked (NULL, e.g. written before 046) is never switched on by it.
+ *
  * Pure and runtime-free so it can be unit-tested under `node --test`.
  */
 
 export type ValidUntilSource = "pos_seed" | "sims_extension" | "manual"
+
+/** Who set the current `is_active`: the POS sync, or a person. */
+export type ActivitySetBy = "pos" | "staff"
+
+/** Longest POS status value the closed-status setting accepts. */
+export const POS_CLOSED_STATUS_MAX_LENGTH = 60
+/** Most values the closed-status setting accepts. */
+export const POS_CLOSED_STATUS_MAX_COUNT = 20
+
+/** A status compared the way the closed-status list is: trimmed, lower case. */
+function statusKey(status: string): string {
+  return status.trim().toLowerCase()
+}
+
+/**
+ * Whether POS reports this outlet with a status staff listed as closed.
+ *
+ * `merchant_outlets.status` is whatever the POS payload's `status`, `state`,
+ * `lifecycle` or `status_code` held (`mapStatus` in merchant-import-mapping.ts):
+ * numeric 1 and 0 arrive as "Active" and "Inactive", anything else as the
+ * text POS sent. No list of POS status values exists, and some of them are
+ * about the licence rather than the shop ("Inactive" may mean lapsed, which
+ * is exactly an outlet that must renew), so nothing is closed unless staff
+ * list it in `renewal_settings.pos_closed_statuses`. Compared trimmed and
+ * case-insensitive. An empty list matches nothing.
+ */
+export function isPosStatusClosed(
+  status: string | null | undefined,
+  closedStatuses: readonly string[]
+): boolean {
+  if (typeof status !== "string" || closedStatuses.length === 0) {
+    return false
+  }
+  const key = statusKey(status)
+  return key !== "" && closedStatuses.some((closed) => statusKey(closed) === key)
+}
+
+/**
+ * The closed-status list as stored (JSON array, or the string mysql2 returns
+ * for a JSON column): trimmed, blanks dropped, de-duplicated without regard to
+ * case. Anything unreadable is an empty list, so the sync switches nothing off.
+ */
+export function parsePosClosedStatuses(value: unknown): string[] {
+  let raw: unknown = value
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw)
+    } catch {
+      return []
+    }
+  }
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const seen = new Set<string>()
+  const statuses: string[] = []
+  for (const item of raw) {
+    if (typeof item !== "string" && typeof item !== "number") continue
+    const text = String(item).trim()
+    if (text === "" || seen.has(statusKey(text))) continue
+    seen.add(statusKey(text))
+    statuses.push(text)
+  }
+  return statuses
+}
 
 /** One outlet as the POS import sees it, with `validUntil` already normalized. */
 export type PosOutletSnapshot = {
@@ -53,6 +128,8 @@ export type ExistingSubscription = {
   /** Last value the import reported. Drift detection only, never authoritative. */
   posValidUntil: string | null
   isActive: boolean
+  /** Who set the current `isActive`; null when nobody recorded it. */
+  activitySetBy: ActivitySetBy | null
 }
 
 /** POS is ahead of the date SIMS extended to: a renewal happened elsewhere. */
@@ -73,6 +150,7 @@ export type SubscriptionChanges = {
   validUntilSource?: ValidUntilSource
   posValidUntil?: string | null
   isActive?: boolean
+  activitySetBy?: ActivitySetBy | null
 }
 
 export type SyncDecision =
@@ -151,11 +229,14 @@ export function simsOwnsValidUntil(existing: ExistingSubscription): boolean {
  * Decide what the sync writes for one outlet.
  *
  * `existing` is null when the outlet has never been seen, which is the only
- * case that seeds `valid_until` from POS unconditionally.
+ * case that seeds `valid_until` from POS unconditionally. `closedStatuses` is
+ * `renewal_settings.pos_closed_statuses`; empty (the default) means POS
+ * status never changes `is_active`.
  */
 export function decideSubscriptionSync(
   snapshot: PosOutletSnapshot,
-  existing: ExistingSubscription | null
+  existing: ExistingSubscription | null,
+  closedStatuses: readonly string[] = []
 ): SyncDecision {
   if (!existing) {
     return { action: "insert", snapshot }
@@ -185,6 +266,8 @@ export function decideSubscriptionSync(
     changes.posValidUntil = snapshot.validUntil
   }
 
+  Object.assign(changes, decideActivity(snapshot.status, existing, closedStatuses))
+
   let drift: ValidUntilDrift | null = null
 
   if (simsOwnsValidUntil(existing)) {
@@ -212,6 +295,44 @@ export function decideSubscriptionSync(
   }
 
   return { action: "update", id: existing.id, changes, drift }
+}
+
+/**
+ * The `is_active` change the POS status calls for, if any.
+ *
+ * A person's decision wins in both directions: once staff set `is_active`
+ * (`activitySetBy = 'staff'`), POS never changes it. Otherwise an active
+ * outlet POS reports with a listed closed status is switched off, and one the
+ * sync itself switched off comes back on when POS stops reporting a listed
+ * status (including when the status is taken off the list). A row switched off
+ * with no marker is left alone.
+ */
+export function decideActivity(
+  posStatus: string | null,
+  existing: Pick<ExistingSubscription, "isActive" | "activitySetBy">,
+  closedStatuses: readonly string[]
+): Pick<SubscriptionChanges, "isActive" | "activitySetBy"> {
+  if (existing.activitySetBy === "staff") {
+    return {}
+  }
+  const closedInPos = isPosStatusClosed(posStatus, closedStatuses)
+  if (existing.isActive && closedInPos) {
+    return { isActive: false, activitySetBy: "pos" }
+  }
+  if (!existing.isActive && !closedInPos && existing.activitySetBy === "pos") {
+    return { isActive: true, activitySetBy: "pos" }
+  }
+  return {}
+}
+
+/** Whether an outlet seen for the first time starts switched off. */
+export function initialActivity(
+  posStatus: string | null,
+  closedStatuses: readonly string[]
+): { isActive: boolean; activitySetBy: ActivitySetBy | null } {
+  return isPosStatusClosed(posStatus, closedStatuses)
+    ? { isActive: false, activitySetBy: "pos" }
+    : { isActive: true, activitySetBy: null }
 }
 
 /**

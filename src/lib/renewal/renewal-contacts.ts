@@ -20,6 +20,7 @@
 import getPool, { withTransaction, type Queryable } from "../db.ts"
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise"
 
+import { defaultChannelsToEnable } from "./channel-defaults.ts"
 import type {
   Channel,
   RenewalContact,
@@ -233,73 +234,122 @@ export type DesignationResult =
  *
  * CC carries no such rule: any number of contacts may be copied, including
  * none.
+ *
+ * Designating a contact either way also switches on the channels its details
+ * can carry and that it has no row for yet (see `channel-defaults.ts`), so an
+ * existing contact is reachable the moment it is made PIC or CC.
  */
 export async function setRenewalDesignation(
   mappingId: string,
   designation: { isRenewalPic: boolean; isRenewalCc: boolean }
 ): Promise<DesignationResult> {
-  return withTransaction(async (connection) => {
-    const [rows] = await connection.query<RowDataPacket[]>(
-      `SELECT id, contact_id, franchise_id, outlet_id
-         FROM contact_outlets WHERE id = ?`,
-      [mappingId]
+  return withTransaction((connection) => setRenewalDesignationOn(connection, mappingId, designation))
+}
+
+/**
+ * `setRenewalDesignation` on a transaction the caller already holds, for the
+ * renewal book import. Same lock and single-PIC rule.
+ */
+export async function setRenewalDesignationOn(
+  connection: PoolConnection,
+  mappingId: string,
+  designation: { isRenewalPic: boolean; isRenewalCc: boolean }
+): Promise<DesignationResult> {
+  const [rows] = await connection.query<RowDataPacket[]>(
+    `SELECT id, contact_id, franchise_id, outlet_id
+       FROM contact_outlets WHERE id = ?`,
+    [mappingId]
+  )
+  const mapping = rows[0] as
+    | {
+        id: string
+        contact_id: string
+        franchise_id: string
+        outlet_id: string | null
+      }
+    | undefined
+
+  if (!mapping) {
+    return { ok: false as const, reason: "mapping_not_found" as const }
+  }
+
+  await lockFranchise(connection, mapping.franchise_id)
+
+  if (designation.isRenewalPic) {
+    // NULL-safe equality: `outlet_id <=> NULL` matches the franchise-wide
+    // slot, which `= NULL` never would.
+    const [clash] = await connection.query<RowDataPacket[]>(
+      `SELECT co.id, co.contact_id, c.name
+         FROM contact_outlets co
+         INNER JOIN contacts c ON c.id = co.contact_id AND c.deleted_at IS NULL
+        WHERE co.franchise_id = ? AND co.outlet_id <=> ?
+          AND co.is_renewal_pic = 1 AND co.id <> ?
+        LIMIT 1
+        FOR UPDATE`,
+      [mapping.franchise_id, mapping.outlet_id, mappingId]
     )
-    const mapping = rows[0] as
-      | {
-          id: string
-          contact_id: string
-          franchise_id: string
-          outlet_id: string | null
-        }
+
+    const taken = clash[0] as
+      | { id: string; contact_id: string; name: string }
       | undefined
 
-    if (!mapping) {
-      return { ok: false as const, reason: "mapping_not_found" as const }
-    }
-
-    await lockFranchise(connection, mapping.franchise_id)
-
-    if (designation.isRenewalPic) {
-      // NULL-safe equality: `outlet_id <=> NULL` matches the franchise-wide
-      // slot, which `= NULL` never would.
-      const [clash] = await connection.query<RowDataPacket[]>(
-        `SELECT co.id, co.contact_id, c.name
-           FROM contact_outlets co
-           INNER JOIN contacts c ON c.id = co.contact_id AND c.deleted_at IS NULL
-          WHERE co.franchise_id = ? AND co.outlet_id <=> ?
-            AND co.is_renewal_pic = 1 AND co.id <> ?
-          LIMIT 1
-          FOR UPDATE`,
-        [mapping.franchise_id, mapping.outlet_id, mappingId]
-      )
-
-      const taken = clash[0] as
-        | { id: string; contact_id: string; name: string }
-        | undefined
-
-      if (taken) {
-        return {
-          ok: false as const,
-          reason: "pic_taken" as const,
-          existingContactId: String(taken.contact_id),
-          existingContactName: taken.name,
-        }
+    if (taken) {
+      return {
+        ok: false as const,
+        reason: "pic_taken" as const,
+        existingContactId: String(taken.contact_id),
+        existingContactName: taken.name,
       }
     }
+  }
 
+  await connection.query<ResultSetHeader>(
+    `UPDATE contact_outlets
+        SET is_renewal_pic = ?, is_renewal_cc = ?
+      WHERE id = ?`,
+    [
+      designation.isRenewalPic ? 1 : 0,
+      designation.isRenewalCc ? 1 : 0,
+      mappingId,
+    ]
+  )
+
+  if (designation.isRenewalPic || designation.isRenewalCc) {
+    await enableDefaultChannels(connection, String(mapping.contact_id))
+  }
+
+  return { ok: true as const }
+}
+
+/** Add the channels a newly designated contact can be reached on. */
+async function enableDefaultChannels(connection: PoolConnection, contactId: string): Promise<void> {
+  const [contactRows] = await connection.query<RowDataPacket[]>(
+    `SELECT c.email,
+            (SELECT p.phone FROM contact_phone_numbers p
+              WHERE p.contact_id = c.id
+              ORDER BY p.is_primary DESC, p.id ASC LIMIT 1) AS primary_phone
+       FROM contacts c WHERE c.id = ? AND c.deleted_at IS NULL`,
+    [contactId]
+  )
+  const contact = contactRows[0] as { email: string | null; primary_phone: string | null } | undefined
+  if (!contact) {
+    return
+  }
+  const [channelRows] = await connection.query<RowDataPacket[]>(
+    `SELECT channel FROM contact_channels WHERE contact_id = ?`,
+    [contactId]
+  )
+  const enable = defaultChannelsToEnable(
+    { email: contact.email, primaryPhone: contact.primary_phone },
+    (channelRows as Array<{ channel: Channel }>).map((row) => row.channel)
+  )
+  for (const channel of enable) {
+    // INSERT IGNORE: a row added in the meantime is the contact's choice.
     await connection.query<ResultSetHeader>(
-      `UPDATE contact_outlets
-          SET is_renewal_pic = ?, is_renewal_cc = ?
-        WHERE id = ?`,
-      [
-        designation.isRenewalPic ? 1 : 0,
-        designation.isRenewalCc ? 1 : 0,
-        mappingId,
-      ]
+      `INSERT IGNORE INTO contact_channels (contact_id, channel, is_enabled) VALUES (?, ?, 1)`,
+      [contactId, channel]
     )
-
-    return { ok: true as const }
-  })
+  }
 }
 
 /**
@@ -313,32 +363,39 @@ export async function setContactChannels(
   contactId: string,
   channels: ReadonlyArray<{ channel: Channel; isEnabled: boolean }>
 ): Promise<void> {
-  await withTransaction(async (connection) => {
-    const keep = channels.map((entry) => entry.channel)
+  await withTransaction((connection) => setContactChannelsOn(connection, contactId, channels))
+}
 
-    if (keep.length === 0) {
-      await connection.query<ResultSetHeader>(
-        `DELETE FROM contact_channels WHERE contact_id = ?`,
-        [contactId]
-      )
-      return
-    }
+/** `setContactChannels` on a transaction the caller already holds. */
+export async function setContactChannelsOn(
+  connection: PoolConnection,
+  contactId: string,
+  channels: ReadonlyArray<{ channel: Channel; isEnabled: boolean }>
+): Promise<void> {
+  const keep = channels.map((entry) => entry.channel)
 
+  if (keep.length === 0) {
     await connection.query<ResultSetHeader>(
-      `DELETE FROM contact_channels
-        WHERE contact_id = ? AND channel NOT IN (${keep.map(() => "?").join(", ")})`,
-      [contactId, ...keep]
+      `DELETE FROM contact_channels WHERE contact_id = ?`,
+      [contactId]
     )
+    return
+  }
 
-    for (const entry of channels) {
-      await connection.query<ResultSetHeader>(
-        `INSERT INTO contact_channels (contact_id, channel, is_enabled)
-         VALUES (?, ?, ?)
-         ON DUPLICATE KEY UPDATE is_enabled = VALUES(is_enabled)`,
-        [contactId, entry.channel, entry.isEnabled ? 1 : 0]
-      )
-    }
-  })
+  await connection.query<ResultSetHeader>(
+    `DELETE FROM contact_channels
+      WHERE contact_id = ? AND channel NOT IN (${keep.map(() => "?").join(", ")})`,
+    [contactId, ...keep]
+  )
+
+  for (const entry of channels) {
+    await connection.query<ResultSetHeader>(
+      `INSERT INTO contact_channels (contact_id, channel, is_enabled)
+       VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE is_enabled = VALUES(is_enabled)`,
+      [contactId, entry.channel, entry.isEnabled ? 1 : 0]
+    )
+  }
 }
 
 /** A contact's channels, for the Contacts UI. */

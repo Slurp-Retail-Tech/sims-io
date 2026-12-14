@@ -16,6 +16,7 @@ import { loadRenewalSettings } from "./settings.ts"
 import { buildSetupChecklist } from "./setup-checklist.ts"
 import type { SetupChecklist } from "./setup-checklist.ts"
 import { addDays } from "./invoice-build.ts"
+import { overviewFunnelStagesSql } from "./metrics.ts"
 import { loadRenewalList } from "./renewal-list-data.ts"
 import type { ListFranchise } from "./renewal-list-data.ts"
 import { todayInAppZone } from "./app-date.ts"
@@ -24,6 +25,8 @@ export type OverviewData = {
   today: string
   /** The steps to a first invoice, ticked off from real data. */
   setup: SetupChecklist
+  /** "Pilot scope: …", or null when the nightly check covers every outlet. */
+  scopeLabel: string | null
   lastRun: { finishedAt: string | null; status: string | null } | null
   kpis: {
     expiringIn30: { count: number; potentialMinor: number }
@@ -33,6 +36,7 @@ export type OverviewData = {
   }
   expiringSoon: ListFranchise[]
   funnel: {
+    /** Proformas created by the cycle or by staff, drafts included; cancelled and superseded ones are left out. */
     invoicesRaised: number
     /** Invoices with at least one reminder actually sent. */
     reminded: number
@@ -72,12 +76,7 @@ export async function loadOverview(db: Queryable = getPool()): Promise<OverviewD
     ),
     db.query<RowDataPacket[]>(
       `SELECT
-         SUM(i.status NOT IN ('cancelled','superseded','draft')) AS raised,
-         SUM(i.status NOT IN ('cancelled','superseded','draft') AND i.open_count > 0) AS opened,
-         SUM(EXISTS (SELECT 1 FROM renewal_dispatches d
-                      WHERE d.invoice_id = i.id AND d.status = 'sent'
-                        AND d.dispatch_type IN ('reminder_first','reminder_second','reminder_final'))) AS reminded,
-         SUM(EXISTS (SELECT 1 FROM renewal_payment_sessions s WHERE s.invoice_id = i.id AND s.cap_session_number IS NOT NULL)) AS sessions,
+         ${overviewFunnelStagesSql()},
          SUM(i.status = 'paid') AS paid,
          SUM(CASE WHEN i.status = 'paid' THEN i.total_amount ELSE 0 END) AS paid_amount,
          SUM(CASE WHEN i.status = 'paid' AND DATE(i.paid_at) >= ? AND DATE(i.paid_at) < ? THEN i.total_amount ELSE 0 END) AS paid_this_month,
@@ -130,6 +129,7 @@ export async function loadOverview(db: Queryable = getPool()): Promise<OverviewD
   return {
     today,
     setup,
+    scopeLabel: runStatus.scopeLabel,
     lastRun: runStatus.lastStatus
       ? { finishedAt: runStatus.lastFinishedAt, status: runStatus.lastStatus }
       : null,

@@ -18,6 +18,8 @@ import { BILLING_PROFILE_HELP } from "@/lib/renewal/help-text"
 
 import { ColumnHeadings, Hint, PageHeader, Pill, PillTabs, plural, shortDateTime } from "../ui"
 import type { Tone } from "../ui"
+import { BillingSwitchesDialog } from "../billing-switches-dialog"
+import type { BillingSwitchesTarget } from "../billing-switches-dialog"
 import { ProfileDialog } from "./profile-dialog"
 import type { Candidate, Profile } from "./profile-dialog"
 
@@ -26,6 +28,7 @@ type Row = {
   companyName: string | null
   outletCount: number
   defaultDocument: "proforma" | "quotation"
+  salesAgent: string | null
   profile: Profile | null
   candidates: Candidate[]
 }
@@ -46,6 +49,9 @@ const PAGE_SIZE = 100
 
 /** Where a franchise stands, for the pill and the filter. */
 function standing(row: Row): { filter: Exclude<Filter, "all">; label: string; tone: Tone; help: string } {
+  if (row.profile?.source === "renewal_book" && row.profile.matchStatus === "auto") {
+    return { filter: "matched", label: "From renewal book", tone: "blue", help: BILLING_PROFILE_HELP.book }
+  }
   if (row.profile) {
     switch (row.profile.matchStatus) {
       case "auto":
@@ -69,8 +75,17 @@ function standing(row: Row): { filter: Exclude<Filter, "all">; label: string; to
  * person to pick, link or type in, because the wrong SSM on an invoice is
  * worse than none.
  */
-export function BillingProfilesView({ canManage, initialSearch }: { canManage: boolean; initialSearch: string }) {
+export function BillingProfilesView({
+  canManage,
+  canManageSubscriptions,
+  initialSearch,
+}: {
+  canManage: boolean
+  canManageSubscriptions: boolean
+  initialSearch: string
+}) {
   const { showToast } = useToast()
+  const [switchesFor, setSwitchesFor] = React.useState<BillingSwitchesTarget | null>(null)
   const [rows, setRows] = React.useState<Row[]>([])
   const [contactCount, setContactCount] = React.useState(0)
   const [lastImportedAt, setLastImportedAt] = React.useState<string | null>(null)
@@ -262,6 +277,7 @@ export function BillingProfilesView({ canManage, initialSearch }: { canManage: b
                         <span className="text-muted-foreground text-xs">
                           FID {row.franchiseId} · {plural(row.outletCount, "outlet")}
                           {row.defaultDocument === "quotation" ? " · issued quotations" : ""}
+                          {row.salesAgent ? ` · agent ${row.salesAgent}` : ""}
                         </span>
                       </div>
                       <div className="flex min-w-0 flex-col">
@@ -287,7 +303,18 @@ export function BillingProfilesView({ canManage, initialSearch }: { canManage: b
                           <Pill tone={state.tone}>{state.label}</Pill>
                         </Hint>
                       </div>
-                      <div className="flex justify-end">
+                      <div className="flex justify-end gap-1">
+                        {canManageSubscriptions ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() =>
+                              setSwitchesFor({ franchiseId: row.franchiseId, label: row.companyName ?? `Franchise ${row.franchiseId}` })
+                            }
+                          >
+                            Switches
+                          </Button>
+                        ) : null}
                         {canManage ? (
                           <Button variant="ghost" size="sm" onClick={() => setEditing(row)}>
                             {row.profile ? "Edit" : row.candidates.length > 0 ? "Review" : "Add"}
@@ -308,6 +335,14 @@ export function BillingProfilesView({ canManage, initialSearch }: { canManage: b
         </CardContent>
       </Card>
 
+      <BillingSwitchesDialog
+        target={switchesFor}
+        canManage={canManageSubscriptions}
+        onOpenChange={(open) => {
+          if (!open) setSwitchesFor(null)
+        }}
+      />
+
       {editing ? (
         <ProfileDialog
           open
@@ -319,9 +354,15 @@ export function BillingProfilesView({ canManage, initialSearch }: { canManage: b
           profile={editing.profile}
           candidates={editing.candidates}
           defaultDocument={editing.defaultDocument}
+          salesAgent={editing.salesAgent}
           onDefaultDocumentChanged={(value) =>
             setRows((current) =>
               current.map((row) => (row.franchiseId === editing.franchiseId ? { ...row, defaultDocument: value } : row))
+            )
+          }
+          onSalesAgentChanged={(value) =>
+            setRows((current) =>
+              current.map((row) => (row.franchiseId === editing.franchiseId ? { ...row, salesAgent: value } : row))
             )
           }
           onSaved={(message) => {

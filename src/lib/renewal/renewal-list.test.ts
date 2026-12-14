@@ -84,9 +84,14 @@ test("reseller-billed and billing hold are recognised before anything else", () 
   assert.equal(deriveOutletState(facts({ billingHold: true, invoiceStatus: "paid" }), today), "on_hold")
 })
 
-test("a voided or draft invoice does not make an outlet look invoiced", () => {
+test("a voided or superseded invoice does not make an outlet look invoiced", () => {
   assert.equal(deriveOutletState(facts({ invoiceStatus: "cancelled" }), today), "not_due")
-  assert.equal(deriveOutletState(facts({ invoiceStatus: "draft" }), today), "not_due")
+  assert.equal(deriveOutletState(facts({ invoiceStatus: "superseded" }), today), "not_due")
+})
+
+test("a created draft proforma reads as raised, as the Overview counts it, not Not due", () => {
+  assert.equal(deriveOutletState(facts({ invoiceStatus: "draft" }), today), "invoiced")
+  assert.equal(deriveOutletState(facts({ invoiceStatus: "draft", reminderSent: true }), today), "reminder_sent")
 })
 
 test("a franchise carries its most urgent outlet", () => {

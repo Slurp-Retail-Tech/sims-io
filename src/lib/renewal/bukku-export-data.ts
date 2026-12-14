@@ -15,9 +15,17 @@ import * as XLSX from "xlsx"
 
 import { getObjectBuffer, uploadObject } from "../storage.ts"
 import { parseBillToSnapshot } from "./bill-to.ts"
-import { buildBukkuRows, buildBukkuSheet, formatBatchReference } from "./bukku-export.ts"
-import type { ExportableLine } from "./bukku-export.ts"
+import {
+  buildBukkuRows,
+  buildBukkuSheet,
+  exportFactsFor,
+  formatBatchReference,
+  invoicesMissingContactCode,
+} from "./bukku-export.ts"
+import type { ExportableLine, MissingContactCode } from "./bukku-export.ts"
+import { parseDocumentMetaSnapshot } from "./document-meta.ts"
 import { loadRenewalSettings } from "./settings.ts"
+import type { RenewalSettings } from "./settings.ts"
 
 export type ExportPreview = {
   invoiceCount: number
@@ -27,6 +35,12 @@ export type ExportPreview = {
   totalPaidInPeriod: number
   /** Paid, but the tax invoice is not issued yet; they join a later export. */
   awaitingTaxInvoice: number
+  /**
+   * Invoices in this export whose franchise has no Bukku contact code: Bukku
+   * matches them by Legal Name only. Add the code to the billing profile first
+   * if the name may not match.
+   */
+  missingContactCode: MissingContactCode[]
 }
 
 export type ExportBatch = {
@@ -55,10 +69,18 @@ type LineRow = RowDataPacket & {
   paid_at: string | null
   company_name: string | null
   bill_to_json: unknown
+  document_meta_json: unknown
+  is_grouped: number | string | null
+  /** The franchise's billing profile today, which wins over the invoice's snapshot. */
+  profile_contact_code: string | null
+  /** Live fallbacks for invoices raised before `document_meta_json` existed. */
+  merchant_name: string | null
+  franchise_sales_agent: string | null
   franchise_id: string
   outlet_name: string | null
   outlet_id: string
   plan_name: string | null
+  license_plan: string | null
   billing_plan: "annually" | "bi_annually"
   previous_valid_until: string | null
   effective_amount: string
@@ -77,12 +99,18 @@ async function loadLines(
 ): Promise<LineRow[]> {
   const [rows] = await db.query<LineRow[]>(
     `SELECT i.id AS invoice_id, i.invoice_number, i.issued_as, i.po_number, ti.invoice_number AS tax_invoice_number,
-            i.paid_at, i.company_name, i.bill_to_json, i.franchise_id,
-            t.outlet_name, t.outlet_id, t.central_id, p.plan_name, t.billing_plan, t.previous_valid_until,
+            i.paid_at, i.company_name, i.bill_to_json, i.document_meta_json, i.is_grouped, i.franchise_id,
+            bp.bukku_contact_code AS profile_contact_code, fs.sales_agent AS franchise_sales_agent,
+            (SELECT m.name FROM merchants m
+              WHERE m.external_id = i.franchise_id OR m.fid = i.franchise_id
+              ORDER BY m.id ASC LIMIT 1) AS merchant_name,
+            t.outlet_name, t.outlet_id, t.central_id, p.plan_name, t.license_plan, t.billing_plan, t.previous_valid_until,
             t.effective_amount, i.tax_rate, i.paid_via, i.cap_transaction_number, i.paid_reference, i.bukku_export_id
        FROM renewal_invoices i
        INNER JOIN renewal_invoice_items t ON t.invoice_id = i.id
        LEFT JOIN subscription_plans p ON p.id = t.plan_id
+       LEFT JOIN renewal_billing_profiles bp ON bp.franchise_id = i.franchise_id
+       LEFT JOIN renewal_franchise_settings fs ON fs.franchise_id = i.franchise_id
        LEFT JOIN renewal_invoices ti
               ON ti.parent_invoice_id = i.id AND ti.document_type = 'tax_invoice' AND ti.deleted_at IS NULL
       WHERE i.deleted_at IS NULL
@@ -105,8 +133,16 @@ function exportable(rows: readonly LineRow[]): LineRow[] {
   return rows.filter((row) => row.tax_invoice_number !== null)
 }
 
-function toExportable(row: LineRow): ExportableLine {
+/** The live values an invoice without a snapshot falls back to, as its PDF does. */
+type LiveDefaults = Pick<RenewalSettings, "paymentTerm" | "defaultSalesAgent">
+
+function toExportable(row: LineRow, live: LiveDefaults): ExportableLine {
   const billTo = parseBillToSnapshot(row.bill_to_json)
+  const facts = exportFactsFor(parseDocumentMetaSnapshot(row.document_meta_json), {
+    franchiseName: row.merchant_name,
+    paymentTerm: live.paymentTerm,
+    salesAgent: row.franchise_sales_agent?.trim() || live.defaultSalesAgent,
+  })
   return {
     invoiceNumber: row.tax_invoice_number ?? row.invoice_number,
     proformaNumber: row.invoice_number,
@@ -115,12 +151,17 @@ function toExportable(row: LineRow): ExportableLine {
     centralId: row.central_id,
     paidAt: row.paid_at,
     companyName: row.company_name,
-    bukkuContactCode: billTo?.bukkuContactCode ?? null,
+    bukkuContactCode: row.profile_contact_code?.trim() || billTo?.bukkuContactCode?.trim() || null,
     legalName: billTo?.legalName ?? null,
     franchiseId: row.franchise_id,
     outletName: row.outlet_name,
     outletId: row.outlet_id,
     planName: row.plan_name,
+    licensePlan: row.license_plan,
+    franchiseName: facts.franchiseName,
+    isGrouped: Number(row.is_grouped) === 1,
+    paymentTerm: facts.paymentTerm,
+    salesAgent: facts.salesAgent,
     billingPlan: row.billing_plan,
     previousValidUntil: row.previous_valid_until,
     effectiveMinor: Math.round(Number(row.effective_amount) * 100),
@@ -137,9 +178,10 @@ export async function previewExport(
   includeExported: boolean,
   db: Queryable = getPool()
 ): Promise<ExportPreview> {
-  const [all, loaded] = await Promise.all([
+  const [all, loaded, settings] = await Promise.all([
     loadLines(paidFrom, paidTo, true, db),
     loadLines(paidFrom, paidTo, includeExported, db),
+    loadRenewalSettings(db),
   ])
   const selected = exportable(loaded)
   const awaiting = new Set(loaded.filter((row) => row.tax_invoice_number === null).map((row) => row.invoice_id))
@@ -153,6 +195,7 @@ export async function previewExport(
     alreadyExported: exportedIds.size,
     totalPaidInPeriod: allInvoiceIds.size,
     awaitingTaxInvoice: awaiting.size,
+    missingContactCode: invoicesMissingContactCode(selected.map((row) => toExportable(row, settings))),
   }
 }
 
@@ -184,7 +227,7 @@ export async function generateExport(
   }
 
   const settings = await loadRenewalSettings(db)
-  const rows = buildBukkuRows(lines.map(toExportable), settings.bukkuDescriptionFormat, {
+  const rows = buildBukkuRows(lines.map((row) => toExportable(row, settings)), settings.bukkuDescriptionFormat, {
     accountCode: settings.bukkuAccountCode,
     taxCode: settings.bukkuTaxCode,
     classificationCode: settings.bukkuClassificationCode,

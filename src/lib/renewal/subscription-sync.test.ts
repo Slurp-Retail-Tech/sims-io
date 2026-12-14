@@ -3,8 +3,12 @@ import test from "node:test"
 
 import {
   isSafeRenewalIdentifier,
+  decideActivity,
   decideSubscriptionSync,
+  initialActivity,
+  isPosStatusClosed,
   normalizePosValidUntil,
+  parsePosClosedStatuses,
   simsOwnsValidUntil,
 } from "./subscription-sync.ts"
 import type {
@@ -39,6 +43,7 @@ function existing(
     lastExtendedAt: null,
     posValidUntil: "2026-10-15 00:00:00.000",
     isActive: true,
+    activitySetBy: null,
     ...overrides,
   }
 }
@@ -268,4 +273,94 @@ test("identifiers that would break a scope key are refused", () => {
   assert.equal(isSafeRenewalIdentifier("104|42"), false)
   assert.equal(isSafeRenewalIdentifier(" "), false)
   assert.equal(isSafeRenewalIdentifier(null), false)
+})
+
+// ---------------------------------------------------------------------------
+// POS status to is_active (migration 046)
+// ---------------------------------------------------------------------------
+
+const CLOSED = ["Permanently closed", "Terminated"]
+
+test("an empty closed-status list, the default, never matches anything", () => {
+  for (const status of ["Inactive", "Closed", "0", "Terminated", "", null, undefined]) {
+    assert.equal(isPosStatusClosed(status, []), false, String(status))
+  }
+})
+
+test("matches only the listed statuses, trimmed and without regard to case", () => {
+  assert.equal(isPosStatusClosed(" permanently CLOSED ", CLOSED), true)
+  assert.equal(isPosStatusClosed("terminated", [" TERMINATED "]), true)
+  for (const status of ["Inactive", "Closed", "ALMOST EXPIRY", "", "  ", null]) {
+    assert.equal(isPosStatusClosed(status, CLOSED), false, String(status))
+  }
+})
+
+test("reads the stored list defensively, dropping blanks and case duplicates", () => {
+  assert.deepEqual(parsePosClosedStatuses([" Closed ", "closed", "", 0]), ["Closed", "0"])
+  assert.deepEqual(parsePosClosedStatuses('["Terminated"]'), ["Terminated"])
+  assert.deepEqual(parsePosClosedStatuses(null), [])
+  assert.deepEqual(parsePosClosedStatuses("not json"), [])
+  assert.deepEqual(parsePosClosedStatuses({ a: 1 }), [])
+})
+
+test("with the default settings the sync never switches an outlet off by POS status", () => {
+  for (const status of ["Inactive", "Closed", "0"]) {
+    const decision = decideSubscriptionSync(snapshot({ status }), existing({ status }))
+    assert.equal(decision.action, "unchanged", status)
+  }
+  assert.deepEqual(initialActivity("Inactive", []), { isActive: true, activitySetBy: null })
+})
+
+test("switches an active outlet off when POS reports a listed status, marked as the sync's doing", () => {
+  const decision = decideSubscriptionSync(
+    snapshot({ status: "Permanently Closed" }),
+    existing({ status: "Active" }),
+    CLOSED
+  )
+  assert.ok(decision.action === "update")
+  assert.equal(decision.changes.isActive, false)
+  assert.equal(decision.changes.activitySetBy, "pos")
+})
+
+test("switches an outlet the sync closed back on when POS stops reporting a listed status", () => {
+  assert.deepEqual(decideActivity("Active", { isActive: false, activitySetBy: "pos" }, CLOSED), {
+    isActive: true,
+    activitySetBy: "pos",
+  })
+  // Taking the status off the list counts too.
+  assert.deepEqual(decideActivity("Terminated", { isActive: false, activitySetBy: "pos" }, []), {
+    isActive: true,
+    activitySetBy: "pos",
+  })
+})
+
+test("a staff decision wins over POS in both directions", () => {
+  // Staff switched it off: POS reopening it changes nothing.
+  assert.deepEqual(decideActivity("Active", { isActive: false, activitySetBy: "staff" }, CLOSED), {})
+  // Staff switched it on (or kept it on): POS reporting it closed changes nothing.
+  assert.deepEqual(decideActivity("Terminated", { isActive: true, activitySetBy: "staff" }, CLOSED), {})
+  const decision = decideSubscriptionSync(
+    snapshot({ status: "Terminated" }),
+    existing({ status: "Terminated", isActive: true, activitySetBy: "staff" }),
+    CLOSED
+  )
+  assert.equal(decision.action, "unchanged")
+})
+
+test("never switches on an outlet switched off by a write that left no marker", () => {
+  // Rows from before 046, or an import that set is_active = 0 without activity_set_by.
+  assert.deepEqual(decideActivity("Active", { isActive: false, activitySetBy: null }, CLOSED), {})
+})
+
+test("leaves an active outlet alone while POS reports an unlisted or unknown status", () => {
+  for (const status of ["Active", null, "Freeze", "Inactive"]) {
+    assert.deepEqual(decideActivity(status, { isActive: true, activitySetBy: null }, CLOSED), {}, String(status))
+    assert.deepEqual(decideActivity(status, { isActive: true, activitySetBy: "pos" }, CLOSED), {}, String(status))
+  }
+})
+
+test("starts an outlet POS already reports with a listed status switched off", () => {
+  assert.deepEqual(initialActivity("Terminated", CLOSED), { isActive: false, activitySetBy: "pos" })
+  assert.deepEqual(initialActivity("Active", CLOSED), { isActive: true, activitySetBy: null })
+  assert.deepEqual(initialActivity(null, CLOSED), { isActive: true, activitySetBy: null })
 })

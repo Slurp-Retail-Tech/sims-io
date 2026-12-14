@@ -179,6 +179,7 @@ export default function RenewalReceiptPage() {
             tax={money(view.totals.taxMinor, view.currencyCode)}
             totalLabel="Total paid"
             total={money(view.totals.totalMinor, view.currencyCode)}
+            remarksLines={[]}
             termsLines={RENEWAL_TERMS_LINES}
             footer={
               <>

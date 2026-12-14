@@ -22,6 +22,7 @@ import {
   buildDocTitle,
   buildDocTypeTitle,
   buildProformaDocMeta,
+  buildRemarksLines,
   buildShipTo,
   documentWord,
 } from "./document-data"
@@ -166,6 +167,11 @@ export default function RenewalProformaPage() {
   const paymentPending = view.payment.state === "pending"
   const currentQuote = view.termQuotes.find((quote) => quote.term === view.term)
   const canPay = view.payability === "payable"
+  const bankRemarks = buildRemarksLines(view)
+  // While payable the remarks sit under the pay button with the rest of the
+  // payment instructions; the document card carries them only when there is
+  // no button to pay with, so they never appear twice.
+  const cardRemarks = canPay ? [] : bankRemarks
 
   return (
     <PublicShell>
@@ -210,6 +216,7 @@ export default function RenewalProformaPage() {
         tax={money(view.totals.taxMinor, view.currencyCode)}
         totalLabel="Total due"
         total={money(view.totals.totalMinor, view.currencyCode)}
+        remarksLines={cardRemarks}
         termsLines={RENEWAL_TERMS_LINES}
       />
 
@@ -314,6 +321,18 @@ export default function RenewalProformaPage() {
             Payment is handled by CommercePay. Your term is locked while the payment session is open,
             and unlocks again if you cancel or it expires.
           </p>
+          {canPay && bankRemarks.length > 0 ? (
+            <div className="mt-4 rounded-[calc(var(--radius)-2px)] border px-3.5 py-3">
+              <div className="text-muted-foreground text-[11px] tracking-[0.05em] uppercase">
+                Paying by bank transfer
+              </div>
+              {bankRemarks.map((line, index) => (
+                <p key={index} className="mt-1 text-xs break-words text-pretty">
+                  {line}
+                </p>
+              ))}
+            </div>
+          ) : null}
         </CardContent>
       </Card>
     </PublicShell>

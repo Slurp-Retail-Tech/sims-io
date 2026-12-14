@@ -2,7 +2,9 @@
  * Send the renewal messages that are due.
  *
  * For each queued row, oldest first: check it still makes sense (the invoice
- * may have been paid or voided since it was queued), hold a reminder for the
+ * may have been paid or voided since it was queued, and a reminder is skipped
+ * if an outlet on it was since switched off, put on hold, handed to a reseller
+ * or taken out of the pilot scope), hold a reminder for the
  * send window, fill the copy, stamp the attempt, call Respond.io once, and
  * settle the row. A failure retries with widening gaps; the third gives up
  * and raises `dispatch_failed` in Actions Required.
@@ -22,13 +24,19 @@ import { createLogger } from "../logger.ts"
 import { isRespondioApiConfigured, sendMessage } from "../respondio-api.ts"
 import { todayInAppZone } from "./app-date.ts"
 import { buildDispatchPayload, buildTemplateVariables } from "./dispatch-message.ts"
+import { cycleScopeFrom, loadScopeFranchiseKeys } from "./cycle-scope-store.ts"
+import type { CycleScope } from "./cycle-scope.ts"
 import {
   cancelReason,
   MAX_DISPATCH_ATTEMPTS,
   nextSendableAt,
   REMINDER_TYPES,
+  rechecksOutletsBeforeSending,
+  reminderSkipReason,
   retryDelayMinutes,
+  whatsappReminderSkip,
 } from "./dispatch-plan.ts"
+import type { ReminderOutletState } from "./dispatch-plan.ts"
 import {
   beginAttempt,
   closeDispatch,
@@ -41,11 +49,12 @@ import {
   retryLater,
 } from "./dispatches.ts"
 import type { DispatchRecord } from "./dispatches.ts"
-import { getTemplate } from "./message-templates.ts"
+import { getTemplate, templateForSend } from "./message-templates.ts"
 import type { TemplateKey } from "./message-templates.ts"
 import { buildPublicView, loadPublicInvoice } from "./public-invoice.ts"
 import { loadRenewalSettings } from "./settings.ts"
 import type { RenewalSettings } from "./settings.ts"
+import { termsLimitedByAgreedPrice } from "./term-change.ts"
 
 const log = createLogger("renewal:dispatch")
 
@@ -74,6 +83,15 @@ type InvoiceContext = {
   dueDate: string | null
   renewalToken: string | null
   singleOutletId: string | null
+  outletIds: string[]
+}
+
+/** What the reminder re-check needs, loaded once per pass. */
+type ReminderGate = {
+  scope: CycleScope
+  scopeKeys: ReadonlySet<string>
+  /** Skip reason per invoice id, so one invoice's recipients share one read. */
+  verdicts: Map<string, string | null>
 }
 
 export async function sendDueDispatches(
@@ -114,6 +132,8 @@ export async function sendDueDispatches(
 
   const today = todayInAppZone()
   const invoices = new Map<string, InvoiceContext | null>()
+  const scope = cycleScopeFrom(settings)
+  const gate: ReminderGate = { scope, scopeKeys: await loadScopeFranchiseKeys(scope, db), verdicts: new Map() }
 
   while (Date.now() < options.deadlineAt) {
     const due = await findDueDispatches(BATCH, db)
@@ -126,7 +146,7 @@ export async function sendDueDispatches(
         report.more = true
         return report
       }
-      const { outcome, rateLimited } = await sendOne(row, { settings, baseUrl, today, invoices }, db)
+      const { outcome, rateLimited } = await sendOne(row, { settings, baseUrl, today, invoices, gate }, db)
       report[outcome] += 1
       if (rateLimited) {
         // Everything else would be refused too until Retry-After passes.
@@ -155,6 +175,7 @@ async function sendOne(
     baseUrl: string
     today: string
     invoices: Map<string, InvoiceContext | null>
+    gate: ReminderGate
   },
   db: Queryable
 ): Promise<SendOutcome> {
@@ -168,6 +189,17 @@ async function sendOne(
   if (cancel) {
     await closeDispatch(row.id, "cancelled", cancel, db)
     return { outcome: "cancelled" }
+  }
+
+  // A reminder whose outlet was switched off, held, handed to a reseller or
+  // taken out of the pilot scope since it was queued is skipped for good: no
+  // send, no retry. Receipts are never skipped this way.
+  if (rechecksOutletsBeforeSending(row.dispatchType)) {
+    const skip = await reminderSkipFor(invoice, context.gate, db)
+    if (skip) {
+      await closeDispatch(row.id, "cancelled", skip, db)
+      return { outcome: "cancelled" }
+    }
   }
 
   // Reminders wait for the send window; a receipt goes as soon as it can.
@@ -204,10 +236,30 @@ async function sendOne(
     { recipientName: row.recipientName ?? "there", today: context.today, graceDays: context.settings.graceWindowDays }
   )
 
+  // The `_v3` copy once it is switched on; otherwise the approved `_v2`. A
+  // WhatsApp row queued before the rule existed, or resent by staff, is
+  // checked again here, so an agreed-term invoice is never sent a `_v2` body
+  // offering a term it cannot take.
+  const template = templateForSend(
+    getTemplate(row.dispatchType as TemplateKey),
+    context.settings.whatsappV3TemplatesEnabled
+  )
+  if (row.channel === "whatsapp") {
+    const skip = whatsappReminderSkip({
+      template,
+      v3Enabled: context.settings.whatsappV3TemplatesEnabled,
+      termsLimitedByAgreedPrice: termsLimitedByAgreedPrice(loaded.lineContexts),
+    })
+    if (skip) {
+      await closeDispatch(row.id, "cancelled", skip, db)
+      return { outcome: "cancelled" }
+    }
+  }
+
   const built = buildDispatchPayload({
     dispatchType: row.dispatchType,
     channel: row.channel,
-    template: getTemplate(row.dispatchType as TemplateKey),
+    template,
     variables,
     renewUrl: `${context.baseUrl}/renew/${invoice.renewalToken}`,
     renewalToken: invoice.renewalToken,
@@ -306,10 +358,48 @@ async function invoiceFor(
         dueDate: row.due_date,
         renewalToken: row.renewal_token,
         singleOutletId: outlets.length === 1 ? outlets[0] : null,
+        outletIds: outlets,
       }
     : null
   cache.set(invoiceId, context)
   return context
+}
+
+/**
+ * The reminder re-check for one invoice: reads the subscriptions of every
+ * outlet on it as they stand now and asks `reminderSkipReason`.
+ */
+async function reminderSkipFor(invoice: InvoiceContext, gate: ReminderGate, db: Queryable): Promise<string | null> {
+  if (gate.verdicts.has(invoice.id)) {
+    return gate.verdicts.get(invoice.id) ?? null
+  }
+  let verdict: string | null = null
+  if (invoice.outletIds.length > 0) {
+    const [rows] = await db.query<
+      Array<RowDataPacket & { outlet_id: string; is_active: number; billing_hold: number; billed_by: "slurp" | "reseller"; valid_until_date: string | null }>
+    >(
+      `SELECT outlet_id, is_active, billing_hold, billed_by, DATE_FORMAT(valid_until_date, '%Y-%m-%d') AS valid_until_date
+         FROM outlet_subscriptions
+        WHERE franchise_id = ? AND outlet_id IN (?) AND deleted_at IS NULL`,
+      [invoice.franchiseId, invoice.outletIds]
+    )
+    const byOutlet = new Map(rows.map((row) => [String(row.outlet_id), row]))
+    const outlets: ReminderOutletState[] = invoice.outletIds.map((outletId) => {
+      const row = byOutlet.get(outletId)
+      return {
+        outletId,
+        franchiseId: invoice.franchiseId,
+        found: row !== undefined,
+        isActive: Number(row?.is_active ?? 0) === 1,
+        billingHold: Number(row?.billing_hold ?? 0) === 1,
+        billedBy: row?.billed_by ?? "slurp",
+        validUntilDate: row?.valid_until_date ?? null,
+      }
+    })
+    verdict = reminderSkipReason(outlets, gate.scope, gate.scopeKeys)
+  }
+  gate.verdicts.set(invoice.id, verdict)
+  return verdict
 }
 
 function channelId(value: string | null | undefined): number | undefined {

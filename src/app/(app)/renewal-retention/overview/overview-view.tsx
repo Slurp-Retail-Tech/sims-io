@@ -18,7 +18,7 @@ import { cn } from "@/lib/utils"
 
 import { METRIC_HELP } from "@/lib/renewal/help-text"
 
-import { daysLabel, KpiTile, longDate, money, PageHeader, Pill, plural, shortDateTime, TONE_DOT, TONE_TEXT } from "../ui"
+import { daysLabel, KpiTile, longDate, money, PageHeader, Pill, PilotScopeNotice, plural, shortDateTime, TONE_DOT, TONE_TEXT } from "../ui"
 import type { Tone } from "../ui"
 
 type Franchise = {
@@ -48,6 +48,7 @@ type Setup = { steps: SetupStep[]; doneCount: number; complete: boolean }
 type Overview = {
   setup?: Setup
   today: string
+  scopeLabel?: string | null
   lastRun: { finishedAt: string | null; status: string | null } | null
   kpis: {
     expiringIn30: { count: number; potentialMinor: number }
@@ -128,7 +129,7 @@ export function OverviewView() {
   const { kpis, funnel } = data
   const monthName = new Date(`${data.today}T00:00:00Z`).toLocaleString("en-GB", { month: "long", timeZone: "UTC" })
   const stages = [
-    { label: "Invoices raised", value: funnel.invoicesRaised, meta: "Proformas live in the invoicing window", tone: "gray" as Tone },
+    { label: "Invoices raised", value: funnel.invoicesRaised, meta: "Proformas created, drafts included (not cancelled or superseded)", tone: "gray" as Tone },
     { label: "Reminded", value: funnel.reminded ?? 0, meta: `${pct(funnel.reminded ?? 0, funnel.invoicesRaised)} sent at least one reminder`, tone: "blue" as Tone },
     { label: "Renewal link opened", value: funnel.linkOpened, meta: `${pct(funnel.linkOpened, funnel.invoicesRaised)} of invoices raised`, tone: "blue" as Tone },
     { label: "Payment initiated", value: funnel.sessionsStarted, meta: "Sessions created at CommercePay", tone: "amber" as Tone },
@@ -148,6 +149,8 @@ export function OverviewView() {
             : "The nightly run has not happened yet"}
         </span>
       </PageHeader>
+
+      <PilotScopeNotice label={data.scopeLabel} />
 
       {data.setup && !data.setup.complete ? <SetupChecklistCard setup={data.setup} /> : null}
 

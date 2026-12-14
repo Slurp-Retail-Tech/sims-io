@@ -13,19 +13,24 @@ import type { ResultSetHeader, RowDataPacket } from "mysql2/promise"
 import { enqueueJobRun } from "../job-runner.ts"
 import { RENEWAL_DISPATCH_JOB_TYPE } from "../job-types.ts"
 import { createLogger } from "../logger.ts"
+import { resolveActionsForInvoice } from "./actions-required.ts"
 import { requeueLatestDispatch } from "./dispatches.ts"
 import { todayInAppZone } from "./app-date.ts"
 import { ensureInvoicePdf } from "./invoice-pdf.ts"
 import { getInvoiceById, minorToDecimal, recordEvent, setInvoiceStatus } from "./invoices.ts"
 import type { InvoiceRecord, IssuedAs } from "./invoices.ts"
 import { allocateInvoiceNumber } from "./numbering.ts"
+import { ACTIONS_SETTLED_BY_OFFLINE_PAYMENT, offlinePaymentRefusal } from "./offline-payment-rules.ts"
 import { applyTaxExclusive, sumMinor } from "./money.ts"
 import { confirmPayment, enqueuePostPayment } from "./payment-confirmation.ts"
-import { findLiveSession, supersedeOpenSessions } from "./payment-sessions.ts"
+import { supersedeOpenSessions } from "./payment-sessions.ts"
 import { runPostPayment } from "./post-payment.ts"
+import { changeInvoiceTerm } from "./term-change-actions.ts"
+import type { TermChangeResult } from "./term-change-actions.ts"
+import { agreedTermOnlyMessage } from "./term-wording.ts"
 import { requiresOverrideApproval, resolvePriceForLine } from "./plan-resolution.ts"
 import type { BillingTerm } from "./plan-resolution.ts"
-import { applyTermChange, loadInvoiceContextById } from "./public-invoice.ts"
+import { loadInvoiceContextById } from "./public-invoice.ts"
 import type { LoadedPublicInvoice } from "./public-invoice.ts"
 
 const log = createLogger("renewal:invoice-actions")
@@ -71,9 +76,10 @@ export async function voidInvoice(
 /**
  * Switch the term on the merchant's behalf.
  *
- * Same repricing as the public switch, recorded as a staff action. An open
- * session is superseded and the invoice returns to issued, because the amount
- * the gateway holds is no longer the amount owed.
+ * Same repricing as the public switch, recorded as a staff action. Only a
+ * change that will apply supersedes an open session and returns the invoice to
+ * issued, because the amount the gateway holds is no longer the amount owed.
+ * A refusal changes nothing.
  */
 export async function setInvoiceTerm(
   invoiceId: string,
@@ -86,30 +92,25 @@ export async function setInvoiceTerm(
     return { ok: false, status: 404, message: "Invoice not found." }
   }
 
-  const live = await findLiveSession(invoiceId, db)
-  if (live) {
-    await supersedeOpenSessions(invoiceId, db)
-    if (loaded.invoice.status === "payment_pending") {
-      await setInvoiceStatus(invoiceId, "issued", actorUserId, "Payment session superseded by a staff term change", db)
-    }
-  }
-
-  const outcome = await applyTermChange(loaded, term, {
-    hasOpenSession: false,
-    actor: "staff",
-    actorUserId,
-  })
-  if (outcome.ok || outcome.reason === "unchanged") {
+  // Decided in full before anything is touched: a refused term leaves the
+  // merchant's payment session and the invoice status as they were.
+  const outcome = await changeInvoiceTerm(
+    loaded,
+    term,
+    { actor: "staff", actorUserId, reopenReason: "Payment session superseded by a staff term change" },
+    db
+  )
+  if (outcome.ok) {
     return { ok: true }
   }
-  const messages: Record<string, string> = {
+  const messages: Record<Extract<TermChangeResult, { ok: false }>["reason"], string> = {
     not_payable: "This invoice can no longer be changed.",
     term_unavailable: "That term is not priced for every outlet on this invoice.",
+    agreed_term_only: agreedTermOnlyMessage(term, outcome.outletId ? { outletId: outcome.outletId } : "renewal"),
     requires_approval: "That term produces a price that needs override approval first.",
     no_plan: "A line on this invoice no longer resolves to a plan.",
-    payment_in_progress: "A payment is in progress.",
   }
-  return { ok: false, status: 409, message: messages[outcome.reason] ?? "Unable to change the term." }
+  return { ok: false, status: 409, message: messages[outcome.reason] }
 }
 
 export type CycleOverrideInput = {
@@ -283,6 +284,11 @@ export async function issueInvoice(
  * cheque. The reference is the audit trail, so it is required. Settles the
  * invoice through the same path as the callback, so the extension, tax
  * invoice, documents, POS push and payer email all follow.
+ *
+ * Also the recovery for a gateway payment that did not match the invoice:
+ * that leaves the invoice `payment_pending` with its session closed, and
+ * staff record it here with the gateway reference (see
+ * `offline-payment-rules.ts`). The mismatch entry closes once it is paid.
  */
 export async function markPaidOffline(
   invoiceId: string,
@@ -294,14 +300,9 @@ export async function markPaidOffline(
   if (!loaded) {
     return { ok: false, status: 404, message: "Invoice not found." }
   }
-  if (loaded.invoice.status === "paid") {
-    return { ok: false, status: 409, message: "This invoice is already paid." }
-  }
-  if (loaded.invoice.status === "cancelled" || loaded.invoice.status === "superseded") {
-    return { ok: false, status: 409, message: "This invoice is closed." }
-  }
-  if (loaded.invoice.documentType !== "proforma") {
-    return { ok: false, status: 409, message: "Only a proforma can be marked paid." }
+  const refusal = offlinePaymentRefusal(loaded.invoice)
+  if (refusal) {
+    return { ok: false, ...refusal }
   }
   const reference = input.reference.trim()
   if (!reference) {
@@ -335,6 +336,7 @@ export async function markPaidOffline(
   if (!outcome.ok) {
     return { ok: false, status: outcome.status, message: outcome.message }
   }
+  await resolveActionsForInvoice(invoiceId, ACTIONS_SETTLED_BY_OFFLINE_PAYMENT, db)
   return { ok: true }
 }
 

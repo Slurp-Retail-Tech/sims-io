@@ -12,6 +12,7 @@
  */
 
 import { daysBetween } from "./invoice-build.ts"
+import { isRaisedInvoice } from "./metrics.ts"
 
 export type RenewalState =
   | "not_due"
@@ -94,7 +95,10 @@ export function deriveOutletState(facts: OutletFacts, today: string): RenewalSta
   if (facts.invoiceStatus === "payment_pending") {
     return "awaiting_payment"
   }
-  if (facts.invoiceStatus && !["cancelled", "superseded", "lapsed", "draft"].includes(facts.invoiceStatus)) {
+  // Raised the way the Overview and Analytics count it (`isRaisedInvoice`): a
+  // created draft proforma is raised, so the outlet does not read "Not due".
+  // A lapsed one is past its grace window and is left to the expiry above.
+  if (facts.invoiceStatus && isRaisedInvoice(facts.invoiceStatus) && facts.invoiceStatus !== "lapsed") {
     return facts.reminderSent ? "reminder_sent" : "invoiced"
   }
   return "not_due"

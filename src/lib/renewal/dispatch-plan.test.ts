@@ -3,12 +3,21 @@ import test from "node:test"
 
 import {
   cancelReason,
+  dropWhatsapp,
   isInsideSendWindow,
   nextSendableAt,
   planDispatches,
+  rechecksOutletsBeforeSending,
+  reminderSkipReason,
   reminderTypeForNight,
   retryDelayMinutes,
+  WHATSAPP_TERM_SKIP_NOTE,
+  whatsappReminderSkip,
 } from "./dispatch-plan.ts"
+import type { ReminderOutletState } from "./dispatch-plan.ts"
+import { resolveScopeFranchiseKeys, UNSCOPED } from "./cycle-scope.ts"
+import { getTemplate, templateForSend } from "./message-templates.ts"
+import type { TemplateKey } from "./message-templates.ts"
 import type { ResolvedRecipient } from "./pic-resolution.ts"
 
 function recipient(overrides: Partial<ResolvedRecipient> & { contactId: string }): ResolvedRecipient {
@@ -129,4 +138,126 @@ test("reminders stop once the invoice closes or the licence expires; receipts ne
   assert.match(cancelReason({ dispatchType: "reminder_final" }, { status: "issued", dueDate: "2026-09-22" }, today) ?? "", /expired/)
   assert.equal(cancelReason({ dispatchType: "receipt" }, { status: "paid", dueDate: "2026-09-22" }, today), null)
   assert.match(cancelReason({ dispatchType: "receipt" }, { status: "cancelled", dueDate: null }, today) ?? "", /not paid/)
+})
+
+// ---------------------------------------------------------------------------
+// Send-time re-check of queued reminders (review fix 4)
+// ---------------------------------------------------------------------------
+
+function outletState(overrides: Partial<ReminderOutletState> = {}): ReminderOutletState {
+  return {
+    outletId: "3",
+    franchiseId: "501",
+    found: true,
+    isActive: true,
+    billingHold: false,
+    billedBy: "slurp",
+    validUntilDate: "2027-02-10",
+    ...overrides,
+  }
+}
+
+test("sends a queued reminder whose outlets are all still billed and in scope", () => {
+  assert.equal(reminderSkipReason([outletState(), outletState({ outletId: "4" })], UNSCOPED), null)
+  assert.equal(reminderSkipReason([], UNSCOPED), null, "an invoice with no item outlets keeps the old behaviour")
+})
+
+test("skips a queued reminder once an outlet on it is held, switched off or reseller-billed", () => {
+  assert.equal(
+    reminderSkipReason([outletState(), outletState({ outletId: "4", billingHold: true })], UNSCOPED),
+    "Skipped: Outlet 4 is on billing hold."
+  )
+  assert.equal(reminderSkipReason([outletState({ isActive: false })], UNSCOPED), "Skipped: Outlet 3 was switched off for renewals.")
+  assert.equal(reminderSkipReason([outletState({ billedBy: "reseller" })], UNSCOPED), "Skipped: Outlet 3 is billed by a reseller.")
+  assert.equal(reminderSkipReason([outletState({ found: false })], UNSCOPED), "Skipped: Outlet 3 no longer has a subscription in SIMS.")
+})
+
+test("skips a queued reminder once its outlet falls out of the pilot scope, by the cycle's own rule", () => {
+  assert.equal(
+    reminderSkipReason([outletState({ validUntilDate: "2027-01-20" })], { expiryFrom: "2027-02-01", franchiseIds: [] }),
+    "Skipped: Outlet 3 is outside the pilot scope."
+  )
+  assert.equal(
+    reminderSkipReason([outletState()], { expiryFrom: null, franchiseIds: ["777"] }),
+    "Skipped: Outlet 3 is outside the pilot scope."
+  )
+  const scope = { expiryFrom: null, franchiseIds: ["F-12"] }
+  const keys = resolveScopeFranchiseKeys(scope, [{ externalId: "501", fid: "F-12" }])
+  assert.equal(reminderSkipReason([outletState()], scope, keys), null, "a listed FID keeps its POS-id outlets in scope")
+})
+
+test("re-checks reminders against their outlets but never a receipt for a payment already made", () => {
+  for (const type of ["reminder_first", "reminder_second", "reminder_final"] as const) {
+    assert.equal(rechecksOutletsBeforeSending(type), true, type)
+  }
+  assert.equal(rechecksOutletsBeforeSending("receipt"), false)
+  // A receipt's only gate stays the invoice being paid, held outlet or not.
+  assert.equal(cancelReason({ dispatchType: "receipt" }, { status: "paid", dueDate: "2020-01-01" }, "2027-02-01"), null)
+})
+
+test("while _v3 is off, an agreed-term invoice gets the first and second reminders by email only", () => {
+  for (const key of ["reminder_first", "reminder_second"] as const) {
+    assert.equal(
+      whatsappReminderSkip({ template: getTemplate(key), v3Enabled: false, termsLimitedByAgreedPrice: true }),
+      WHATSAPP_TERM_SKIP_NOTE
+    )
+  }
+  assert.equal(WHATSAPP_TERM_SKIP_NOTE, "WhatsApp skipped: approved template offers a term this outlet cannot take")
+})
+
+test("the final reminder and the receipt offer no term choice, so they always go on WhatsApp", () => {
+  for (const key of ["reminder_final", "receipt"] as const) {
+    assert.equal(whatsappReminderSkip({ template: getTemplate(key), v3Enabled: false, termsLimitedByAgreedPrice: true }), null)
+  }
+})
+
+test("a catalog-priced invoice is unchanged: every reminder still goes on WhatsApp", () => {
+  for (const key of ["reminder_first", "reminder_second", "reminder_final"] as const) {
+    assert.equal(whatsappReminderSkip({ template: getTemplate(key), v3Enabled: false, termsLimitedByAgreedPrice: false }), null)
+  }
+})
+
+test("once the _v3 switch is on, agreed-term invoices get WhatsApp reminders again", () => {
+  for (const key of ["reminder_first", "reminder_second"] as const) {
+    assert.equal(whatsappReminderSkip({ template: getTemplate(key), v3Enabled: true, termsLimitedByAgreedPrice: true }), null)
+    // What the sender checks is the copy it will send: _v3 offers no choice.
+    const sent = templateForSend(getTemplate(key), true)
+    assert.equal(whatsappReminderSkip({ template: sent, v3Enabled: true, termsLimitedByAgreedPrice: true }), null)
+  }
+})
+
+test("a skip drops the WhatsApp rows only; email rows stay as planned", () => {
+  const planned = planDispatches("reminder_first", {
+    pic: recipient({
+      contactId: "1",
+      usable: [
+        { channel: "email", address: "pic@example.com" },
+        { channel: "whatsapp", address: "+60123456789" },
+      ],
+    }),
+    ccs: [recipient({ contactId: "2", role: "cc", usable: [{ channel: "whatsapp", address: "+60198765432" }] })],
+  })
+  const kept = dropWhatsapp(planned, WHATSAPP_TERM_SKIP_NOTE)
+  assert.deepEqual(
+    kept.planned.map((row) => row.channel),
+    ["email"]
+  )
+  assert.deepEqual(
+    kept.skipped.map((row) => row.recipientName),
+    ["Contact 1", "Contact 2"]
+  )
+  const untouched = dropWhatsapp(planned, null)
+  assert.equal(untouched.planned.length, planned.length)
+  assert.equal(untouched.skipped.length, 0)
+})
+
+test("the setting switches the first and second reminders to _v3 and leaves the rest alone", () => {
+  const keys: TemplateKey[] = ["reminder_first", "reminder_second", "reminder_final", "receipt"]
+  for (const key of keys) {
+    assert.equal(templateForSend(getTemplate(key), false), getTemplate(key))
+  }
+  assert.equal(templateForSend(getTemplate("reminder_first"), true).whatsappTemplate, "renewal_reminder_first_v3")
+  assert.equal(templateForSend(getTemplate("reminder_second"), true).whatsappTemplate, "renewal_reminder_second_v3")
+  assert.equal(templateForSend(getTemplate("reminder_final"), true).whatsappTemplate, "renewal_reminder_final_v2")
+  assert.equal(templateForSend(getTemplate("receipt"), true).whatsappTemplate, "renewal_payment_receipt_v2")
 })

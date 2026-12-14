@@ -1572,15 +1572,113 @@ Mode – MY" import layout (`buildBukkuRows` / `buildBukkuSheet` in
 `bukku-export.ts`): `#` comment lines, one `$` line naming the template's
 columns, then one row per paid line with an empty first cell. `No.` is the
 linked INV- tax invoice (`parent_invoice_id`) and `Reference No.` the PI-
-proforma. The customer is matched by `Contact Code` from the invoice's
-`bill_to_json`, with `Legal Name` as Bukku's fallback; `Account`, `Tax` (named
-only when the line carries tax) and `Classification Code` come from
+proforma. The customer is matched by `Contact Code` from the franchise's
+billing profile today (`renewal_billing_profiles.bukku_contact_code`), else the
+one in the invoice's `bill_to_json`, with `Legal Name` as Bukku's fallback; the
+export screen lists every invoice without a code (`missingContactCode` in the
+preview) so finance can add it first. `Account`, `Tax` (named only when the
+line carries tax) and `Classification Code` come from
 `renewal_settings.bukku_account_code`, `bukku_tax_code` and
-`bukku_classification_code` (migration 040). The payment method and reference
-go in `Description`, and the outlet ID in the `Field:outlet_id` custom field.
-Paid invoices whose tax invoice is not issued yet are left out and join a
-later batch. Batches generated before the change are CSV and still download as
-CSV.
+`bukku_classification_code` (migration 040). `Title` is the PDF heading
+(`buildDocTitle`: `(RN) FRANCHISE @ OUTLET - SLURP! PLAN LICENSE RENEWAL
+(TERM)`, or `@ N OUTLETS` for a grouped invoice), and `Item Description` is
+the same heading for that row's outlet followed by the period it covers
+(`{heading} · {period}`, `DEFAULT_ITEM_DESCRIPTION`) unless
+`renewal_settings.bukku_description_format` is set (tokens `{heading}`,
+`{plan}`, `{outlet}`, `{period}`, `{oid}`, `{term}`). `Payment Term` and
+`Field:sales_agent` come from the invoice's `document_meta_json` snapshot,
+falling back to the live settings (franchise sales agent, then the default)
+only for invoices raised before snapshots existed (`exportFactsFor`). The
+payment method and reference go in `Description`, and the outlet ID in the
+`Field:outlet_id` custom field. Paid invoices whose tax invoice is not issued
+yet are left out and join a later batch. Batches generated before the change
+are CSV and still download as CSV.
+
+**Invoices raised.** Overview's funnel and Analytics count a proforma as
+raised from the moment the cycle or a person creates it, drafts and lapsed
+ones included; only `cancelled` and `superseded` are left out
+(`NOT_RAISED_STATUSES` / `isRaisedInvoice` in `metrics.ts`, which the Overview
+SQL reads too). Drafts stay drafts until someone clicks Issue, but their link,
+reminders and payment work, so excluding them undercounted the funnel.
+
+**Agreed prices set the terms.** An outlet whose assignment carries an
+override (an agreed price) is offered and invoiced only on the term or terms
+that carry one: a yearly-only override renews yearly, a six-month-only one
+renews for six months at that price (never the catalog yearly price), and one
+agreed on both terms keeps both. Catalog-priced outlets keep both terms (owner
+decision, 8 Dec 2026). `agreedTerms` / `agreedTermRefusal` /
+`chooseInvoiceTerm` in `plan-resolution.ts` carry the rule: `availableTerms`
+drops the uncovered term, so the `/renew` term picker offers the terms every
+line can be offered at; `repriceInvoiceForTerm` and `decideTermChange` refuse
+the other term with `agreed_term_only`; manual renewal refuses it per outlet;
+and the cycle invoices on the assignment's default term when the agreed price
+covers it, otherwise on the term it does cover, logging why ("Invoice term
+overruled by the agreed price") and counting `termsOverruledByAgreedPrice`.
+A cycle group whose lines resolve to different terms is split by term
+(`splitGroupByTerm`). The Renewal List projects the same term.
+
+**Term changes are decided before anything is written (4.49.6).**
+`decideTermChange` (`term-change.ts`, pure) finds every refusal first:
+payability, the agreed-term rule, the terms every line can take and a full
+dry-run reprice. Only an `apply` decision supersedes the live payment session,
+puts a `payment_pending` invoice back to `issued` and writes the lines
+(`changeInvoiceTerm` in `term-change-actions.ts`, used by the staff
+**Override term** action and the public term API). A refused term leaves the
+invoice, its session and its status exactly as they were. The staff dialog
+offers only the terms `termOptionsForInvoice` accepts (returned as
+`termOptions` by `GET /api/renewals/invoices/[invoiceId]`) and names the
+reason for the others. The proforma's HOW TO PAY sentence and the reminder
+emails name only the terms the invoice can take (`term-wording.ts`,
+`availableTermsForInvoice`); the agreed-term refusal reads "This outlet's
+agreed price is for 1 year only." The WhatsApp reminder bodies are left as
+submitted to Meta: `renewal_reminder_first_v2` still says "choose a 1-year or
+6-month term" and the second says "{totalAnnual} at the 1-year term", so they
+need a resubmitted template before dispatch reaches an agreed-term outlet.
+
+**Term-neutral WhatsApp reminders (4.49.7).** Each template in
+`message-templates.ts` records `whatsappOffersTermChoice` (true for
+`reminder_first` and `reminder_second` only; the final reminder names no term
+and the receipt states the paid term) and, for those two, a `whatsappV3`
+copy: `renewal_reminder_first_v3` and `renewal_reminder_second_v3`, same
+variable count and button, no term offered (the second's seventh value is the
+invoice's own total, `{totalCurrent}`, instead of `{totalAnnual}`). Migration
+048 adds `renewal_settings.whatsapp_v3_templates_enabled` (default 0), shown on
+Renewal Settings as "Use the term-neutral WhatsApp reminders (_v3)";
+`templateForSend` swaps in the `_v3` name, body and button when it is on.
+While it is off, `whatsappReminderSkip` (`dispatch-plan.ts`, pure) refuses the
+WhatsApp rows of a term-offering reminder on an invoice where any line's
+agreed price covers one term only (`termsLimitedByAgreedPrice`, from
+`agreedTerms`); a catalog-only invoice is never skipped, whatever its plan's
+catalog terms. `queueRenewalMessages` drops those rows before enqueueing
+(`dropWhatsapp`), queues the email rows, logs the note "WhatsApp skipped:
+approved template offers a term this outlet cannot take" and records a
+`whatsapp_reminder_skipped` invoice event (recipients, email rows queued,
+reason) shown on the invoice timeline. The sender applies the same rule at
+send time, so a WhatsApp row queued earlier or resent is closed `cancelled`
+with that note. A recipient with WhatsApp only gets no first or second
+reminder on such an invoice; the timeline event says so when nobody has email.
+
+**Overview funnel stages.** `overviewFunnelStagesSql` (`metrics.ts`) filters
+raised, opened, reminded and sessions by the same raised set
+(`NOT_RAISED_STATUSES`) Analytics uses, so no later stage can exceed raised.
+The Renewal List reads a created draft proforma as "Invoice raised", not
+"Not due".
+
+**SQL placeholder guard.** `src/lib/sql-placeholder-guard.test.ts` checks every
+INSERT's columns against each VALUES tuple and every query's `?` count against
+its parameters. It inlines `const` strings and numbers, follows SQL and
+parameter arrays held in `const`s, and counts spreads of literal arrays. Every
+statement it cannot check is printed by file:line with the reason, and each
+file has a budget of them: a new unchecked statement fails the test until it
+is made checkable or the budget is raised in the same change.
+
+**Amount mismatch recovery.** A gateway payment that does not match the
+invoice marks the session `paid`, leaves the invoice `payment_pending`, and
+raises `payment_amount_mismatch`; a later correct callback for the same
+session is a duplicate. Confirmation is unchanged. Staff check the gateway and
+either use **Mark paid offline** with the gateway reference (allowed on any
+open proforma, `payment_pending` included, whatever its sessions say; see
+`offline-payment-rules.ts`), which closes the entry, or refund the payment.
 
 **Renewal message copy.** Every template in `message-templates.ts` opens
 with `GREETING` ("Dear Valued Merchant,") and no longer uses `{picName}`;
@@ -1704,10 +1802,64 @@ were rendered with. An open proforma can be re-rendered with **Re-print
 proforma** (`reprint_proforma` action, recorded in the timeline); issued tax
 invoices and receipts are never re-rendered.
 
+**Proforma parity with the finance team's manual document.** The manual
+proforma the finance team issues by hand carries a payment term, a sales agent,
+the PIC's name and phone under Bill To, the outlet's street address under Ship
+To, and bank transfer details. SIMS now prints the same, from migration 047.
+
+- The heading names the franchise and the outlet, not the billing entity:
+  `(RN) <franchise> @ <outlet> - SLURP! <PLAN> LICENSE RENEWAL (YEARLY)`.
+  The franchise is `merchants.name` (the POS brand; the legal company name is
+  `$.company` and belongs under Bill To), read by `franchiseNameFor`. A grouped
+  invoice heads with `<n> OUTLETS`, and a franchise whose outlets resolve to
+  different plans heads without a plan name. A missing merchant row falls back
+  to the company name, as before.
+- Dates in the meta block are `dd/mm/yyyy` (`docShortDate`); the renewal line
+  reads `SUBSCRIPTION DURATION: 30 JAN 2025 - 30 JAN 2026`.
+- `renewal_settings.payment_term` (`NET30`), `default_sales_agent` and
+  `bank_transfer_remarks` (newline per printed line, 8 lines) are edited on
+  Renewal Settings. An empty value prints nothing. A franchise can name its own
+  agent on Billing Profiles (`renewal_franchise_settings.sales_agent`,
+  `setSalesAgent`), falling back to the default.
+- Bill To adds the renewal PIC's name and phone. They are resolved when the
+  document is created (`billToSnapshotWithPic`) and stored in
+  `renewal_invoices.bill_to_json` beside the billing profile, so a later change
+  of contact does not rewrite a document that has already been issued.
+  `refreshOpenDocuments` preserves them when a profile changes.
+- Ship To prints `Outlet Name: <outlet>` and the outlet street address, from
+  `outlet_subscriptions.ship_to_address` (045), snapshotted onto
+  `renewal_invoice_items.ship_to_address` when the document is created. A
+  missing address (or an item issued before 047) simply omits the lines. A
+  grouped invoice prints `<n> outlets (see items)` and the FID, and each line
+  carries its own outlet name and address beneath the description: twenty
+  outlets with addresses used to bury the table pages deep.
+  `copyItemForTaxInvoice` (`invoice-item-copy.ts`, pure) is the one place a
+  proforma line is copied onto its tax invoice, so the address, the plan and
+  the amounts cannot drift apart between the two documents.
+- The line's U/Price is the price actually charged (the agreed price), and Amt
+  equals it. The catalog price and the adjustment stay in
+  `renewal_invoice_items`, in staff reports and in the Bukku export; no
+  merchant document prints a second figure, and there is no Disc column.
+- The heading facts are snapshotted when the document is created:
+  `renewal_invoices.document_meta_json` (`document-meta.ts`) holds the
+  franchise name, payment term, sales agent and bank remarks, and the tax
+  invoice copies it with `bill_to_json`. Rendering prefers the snapshot, so a
+  later settings or merchant change cannot rewrite the merchant's page or the
+  PDF of a document already issued; rows issued before the column existed hold
+  NULL and render from the live values, as they did then.
+- Bank transfer details print as a **Remarks** block beside the online **How to
+  pay** block on the proforma (and a quotation), and under the pay button on
+  `/renew/{token}` while the renewal is payable. A receipt or tax invoice
+  records a payment already made and carries no remarks. Online payment is
+  unaffected: bank transfer is the fallback for merchants who will not pay
+  online.
+
 **Document preview.** **Preview documents** on the Company details card in
 Renewal Settings opens a dialog with a toggle between a sample proforma, tax
 invoice and receipt (`sample-document.ts`: a made-up
-two-outlet renewal whose every name and number says SAMPLE) drawn by the
+two-outlet renewal whose every name and number says SAMPLE, one outlet at an
+agreed price below catalog, with a PIC, outlet addresses, and the
+payment term, sales agent and bank remarks as typed) drawn by the
 merchant page's `RenewalDocumentCard`. The on-screen preview follows the form
 as it is typed, through `previewSellerBlock`, which applies `buildSellerBlock`'s
 rules over the environment-only letterhead the settings GET returns as
@@ -1773,6 +1925,91 @@ same window through `?month=` (`YYYY-MM` or `YYYY`, which replaces the
 directories for the list are loaded in three queries for every franchise
 (`loadRenewalDirectories`) instead of three per franchise.
 
+**Pilot controls (migration 046).** Controls for running the cycle on
+real merchant data, each with its rule in a pure, tested module.
+
+- *Pilot scope.* `renewal_settings.cycle_scope_expiry_from` (DATE) and
+  `cycle_scope_franchise_ids` (JSON array, FIDs or POS ids; each is widened to
+  the merchant's other identifier, `resolveScopeFranchiseKeys`) limit the
+  nightly cycle's due pass (invoices and the reminder queued with them), the
+  readiness sweep and the missing-expiry check to outlets expiring on or after
+  the date and, when the list is non-empty, in those franchises
+  (`cycle-scope.ts`, `splitForCycle`). Both blank means every outlet. Existing
+  invoices are never scoped: the lapse and stale-proforma sweeps, payment,
+  post-payment and the public page run as before, and manual **New renewal**
+  is not limited. An open proforma for an out-of-scope outlet gets no further
+  reminders, and a reminder already queued is skipped at send time (below).
+  Franchise ids are compared as trimmed strings without regard to case
+  (`franchiseKey`), whether they arrive as numbers or strings. Overview and Actions Required state the active scope
+  (`describeCycleScope`: "Pilot scope: outlets expiring from 1 Feb 2027, all
+  franchises"), and the run status counts only in-scope outlets.
+- *What the cycle skips.* Reseller-billed outlets, outlets on a billing hold and
+  out-of-scope outlets are taken out before any check (`cycleSkipReason`), so
+  they raise no plan or PIC entry; an entry they had from before resolves on
+  the next run. Held and reseller-billed outlets due beside a grouped invoice
+  are still recorded in its `excluded_outlets_json`. `is_active = 0` outlets
+  were already filtered by the query.
+- *Missing expiry.* Every run raises the blocking `missing_valid_until` for
+  active, Slurp-billed, not-held outlets whose `valid_until` is NULL. With no
+  scope, every such outlet; with a scope that lists franchises, only outlets
+  of those franchises; with a scope that has a date and no franchise list,
+  none (an outlet with no date cannot be placed against the date). The entry
+  resolves once the date arrives or the outlet stops qualifying (`planMissingExpiryEntries`, `sweepMissingValidUntil`
+  in `cycle-scope-store.ts`). Entries tied to an invoice belong to
+  post-payment and are left alone.
+- *Staff switches.* `GET`/`PATCH /api/renewals/subscriptions/[franchiseId]/switches`
+  (read: subscriptions manage, Renewal List or Billing Profiles key; write:
+  subscriptions manage) set `renewal_franchise_settings.group_invoice_enabled`
+  and, per outlet, `is_active`, `billing_hold` + `hold_reason` and `billed_by` +
+  `reseller_name`. A hold needs a reason and a reseller a name; lifting the hold
+  or returning to Slurp clears them (`billing-switches-rules.ts`). Every change
+  writes one `renewal_subscription_events` row (event type, actor, before and
+  after). Setting `is_active` by hand, either way, records
+  `activity_set_by = 'staff'`; sending the current value pins it the same way
+  (**Keep it on** / **Keep it off** in the dialog). The dialog, opened from a Renewal List franchise card or a
+  Billing Profiles row, lists every outlet, inactive ones included, with the
+  last 20 changes.
+- *POS-closed outlets (opt-in).* `renewal_settings.pos_closed_statuses` (JSON
+  array, edited on the Settings page; empty by default) lists the POS outlet
+  statuses that mean an outlet has closed for good. `merchant_outlets.status`
+  is the POS `status`, `state`, `lifecycle` or `status_code` (`mapStatus`:
+  numeric 1/0 become Active/Inactive, other values pass through), and some
+  values describe the licence rather than the shop, so nothing is mapped until
+  staff list it. With the list empty the sync never switches an outlet off by
+  POS status. A listed status (trimmed, case-insensitive; `isPosStatusClosed`)
+  switches an active outlet off, recorded as
+  `outlet_subscriptions.activity_set_by = 'pos'`, and the sync switches it back
+  on when POS stops reporting a listed status (`subscription-sync.ts`,
+  `decideActivity`, `initialActivity`). `activity_set_by` records who set the
+  current `is_active`: a `'staff'` row is never changed by the sync, in either
+  direction, and the sync's UPDATE re-checks that in SQL so a switch made
+  while it runs is kept. A row with no marker (NULL: written before 046 or by
+  an import that does not set it) is never switched on. `billing_hold` is
+  never written by the sync.
+- *Queued reminders.* At send time the dispatch sender re-reads the
+  subscriptions of every outlet on a reminder's invoice. If any was switched
+  off, put on billing hold, made reseller-billed, lost its subscription or
+  left the pilot scope since the reminder was queued, the row is closed as
+  `cancelled` with a "Skipped: …" note: no send, no retry
+  (`reminderSkipReason` in `dispatch-plan.ts`). Receipts are never re-checked.
+- *Channels on designation.* Making a contact renewal PIC or CC
+  (`setRenewalDesignation`) adds the channels it has no row for and can be
+  reached on: email for a usable address, WhatsApp only for a recognised
+  mobile number (Malaysia +601…, Singapore +658/+659; landlines and other
+  countries are left to a person) (`channel-defaults.ts`). A channel already
+  present, enabled or switched off, is never changed.
+- *Number prefixes.* `renewal_settings.proforma_number_prefix`,
+  `quotation_number_prefix` and `tax_invoice_number_prefix` (2 to 6 capital
+  letters, distinct; defaults PI, QT and INV) give the `<PREFIX>-YYYY/MM-NNN`
+  prefix. `renewal_invoice_sequences.series` is now the prefix itself
+  (VARCHAR(6)), so each prefix has its own monthly counter: a new prefix starts
+  at 001, a return to an old one continues its counter, and no number is
+  issued twice (`numbering.ts`, `prefixForSeries`).
+- *Cadence check.* A settings change that touches the reminder offsets or the
+  readiness window must keep the window at least the furthest offset
+  (`crossFieldErrors`, judged against the saved settings). The Settings page
+  has a one-click pilot cadence: T-30, T-15, T-5, T-1, with a 45-day window.
+
 ## Renewal message dispatch (Respond.io)
 
 Reminders and receipts go to the renewal PIC and every CC, on each channel
@@ -1812,6 +2049,169 @@ It ships switched off (`dispatch_enabled`).
   reminded invoices and failed messages.
 - **Payer documents stay on SMTP** (`post-payment.ts`), not Respond.io: a
   deliberate deviation from PRD 4.15 (AC22), held by the same kill switch.
+
+## Renewal book import
+
+**Renewal → Import** (`/renewal-retention/import`) loads the renewal book (the
+Finance spreadsheet, .xlsx or .csv) into SIMS: plan assignments and agreed
+prices, renewal PIC and CCs, billing profiles, ship-to addresses and each
+outlet's billing flags. Staff run a dry run, read the report, then commit.
+Committing the same book again changes nothing. The import only ever adds
+what SIMS lacks or takes an outlet out of billing; anything a person set in
+SIMS wins, and every disagreement is reported on its row.
+
+- **Layers.** `book-import-parse.ts` (pure, tested) reads the workbook, finds
+  the header row and parses dates, prices, terms, tiers, flags, people and
+  billing details. `book-import-plan.ts` (pure, tested) diffs each franchise
+  against a snapshot of SIMS and returns the operations plus a per-row
+  outcome. `book-import-apply.ts` (pure, tested) builds the outlet and profile
+  SQL, so tests check every column it names against the migrations.
+  `book-import.ts` loads the snapshot, executes the plan and records each
+  run. The routes under `/api/renewals/import/` (`dry-run`, `commit`, `runs`,
+  `runs/[runId]`) stay thin.
+- **File limits.** The upload is read up to 5 MB and no further (413), .xlsx
+  or .csv only. Only the first sheet is parsed (`sheets: 0`), at most 5,000
+  outlets (`sheetRows`); a sheet whose used range runs past that is refused,
+  not truncated. Columns past 200 are ignored. Parsing is bounded by these
+  limits plus an elapsed-time check after it; the bundled xlsx cannot be
+  interrupted mid-parse without a worker thread.
+- **xlsx 0.18.5.** The npm package carries CVE-2023-30533 (prototype
+  pollution) and CVE-2024-22363 (ReDoS). Both are fixed in SheetJS 0.19.3 and
+  0.20.2+, published only on cdn.sheetjs.com, not npm. The limits above
+  narrow the exposure; the upgrade is a separate decision.
+- **Keys, never guesses.** FID (the merchant's `external_id`, or its `fid`
+  alias) plus OID resolve to `outlet_subscriptions`. `merchants.fid` is not
+  unique: a fid shared by several merchants is ambiguous, never resolved to
+  any of them, and its rows are errors. Rows with a blank OID, an unknown
+  franchise or outlet, or a repeated FID:OID are errors and are skipped.
+- **Mangled numbers.** Registration, Old Registration, TIN, SST and phone
+  cells are read as the spreadsheet displays them. A value shown in exponent
+  form (`2.02001E+11`, Excel's General format for 12 digits), a registration
+  number stored as a number with fewer than 12 digits, or a mobile stored as
+  a number without its leading 0 is a row warning and is not written.
+- **Expiry is never written.** A row whose Expiry Date differs from
+  `valid_until_date`, or whose outlet has none, is reported (*Expiry differs*).
+  If the end of the Renewal Date range differs from Expiry Date, that is a
+  warning.
+- **Prices.**
+  - Price accepts `1234`, `1234.5`, `1234.50` and `1,234.50` (an `RM` prefix
+    is allowed). A decimal comma (`12,00`, `1.234,50`) or anything else is a
+    row error, because reading a decimal comma as thousands multiplies the
+    price by a hundred.
+  - Licence Plan (essential/meal/premium/feast) picks the plan chosen for
+    that tier on the form. Blank or unknown tiers use the form's default plan.
+  - Payment Plan: ANNUALLY maps to `annually`; BI-ANNUALLY, HALF YEARLY and
+    6 MONTHS map to `bi_annually`; any other value is a row error.
+  - Every assignment the import makes, catalog price included, carries the
+    reason "Imported from renewal book <date>". That is how a later import
+    tells its own assignments from a person's.
+  - Only an assignment an earlier import made is superseded. When an outlet
+    is priced today (its own assignment, else the franchise's) by one a
+    person made, at a different plan, term or price, SIMS is kept and the row
+    reports "SIMS price RM x kept …; the book says RM y". These are counted as
+    *price conflicts*.
+  - Scope is franchise only when every billable row shares plan, term and
+    price, no row is blocked or in conflict, every billable SIMS outlet of the
+    franchise is in the book, and the franchise's current assignment is absent,
+    the import's own, or the same price. Otherwise it is per outlet. A
+    franchise price ends only the outlet assignments an earlier import made.
+  - Writes go through `createAssignmentOn`, so the usual supersede, lock and
+    approval rules apply. Over-threshold overrides are created `pending`.
+- **Approving imported prices.** The commit option needs the approve-override
+  key. The dry run lists every price it would approve (`approvals`: outlet or
+  whole franchise, plan, term, catalog, agreed, variance), and the commit
+  confirmation shows that list. Each item's key binds the file's SHA-256,
+  franchise, scope, plan, term and price. Commit sends back the reviewed keys;
+  only those are approved, and any other price stays pending with a warning.
+  Commit with the option ticked but no key list is refused (400). The
+  committer is recorded as approver.
+- **Branch and Status.** One way only: the import takes an outlet out of
+  billing, never puts it back.
+  - Branch containing RESELLER: `billed_by = 'reseller'`, with
+    `reseller_name`, only from `slurp`. A different reseller name, or a SIMS
+    reseller outlet whose Branch names none, is reported.
+  - Closed, Switched System, Discontinued, MIA and Branch PLUS WITHDRAWN:
+    `is_active = 0` with `activity_set_by = 'staff'` (migration 046), so the
+    POS sync does not switch it back on. An outlet staff pinned on
+    (`is_active = 1`, `activity_set_by = 'staff'`) is kept on and reported.
+  - Freeze: `billing_hold = 1`, with the reason prefixed "Renewal book: ".
+  - ACTIVE, ALMOST EXPIRY, Account Renewed or blank change nothing. ACTIVE
+    (or the other two) against an outlet SIMS has off or on hold is reported:
+    "Off in SIMS, active in the book: switch it on by hand if that is right."
+  - An unknown status changes nothing and is reported as a warning.
+- **Audit.** Every flag the import changes writes a
+  `renewal_subscription_events` row through `recordSwitchEvent` (migration
+  046), with the importing user as actor and `source: "renewal_book_import"`
+  in the payload; the switch history shows it as "(renewal book import)".
+- **Contacts.**
+  - PIC 1 (name, email, mobiles) becomes the renewal PIC; PIC 2 and 3 become
+    CCs.
+  - Phone cells are split and only Malaysian mobiles are kept. Values are
+    checked with `toE164` and `isUsableEmail`.
+  - An existing contact with the same email is reused, so a shared mailbox
+    stays one contact across franchises. A phone that already belongs to
+    another contact is not copied. Before inserting, the existing duplicate
+    finder runs inside the transaction.
+  - A channel is enabled only when its address is usable.
+  - Scope is franchise only when every billable row names the same people
+    and every billable SIMS outlet is in the book; otherwise per outlet.
+  - A renewal PIC someone designated is never replaced: not for the same
+    slot, and for an outlet, not when the franchise has a PIC (an outlet PIC
+    would shadow it). Both are reported. A contact mapped to the whole
+    franchise is not designated for one outlet through that mapping.
+- **Billing profiles.**
+  - Fields: Company Name as legal name, registration number (12 digits read
+    as BRN), old registration number, TIN, SST and billing address
+    (postcode and state split out).
+  - No profile: one is created from the book's non-blank fields with
+    `source = 'renewal_book'` (migration 045), `match_status = 'auto'`.
+  - The book's own unconfirmed profile (`renewal_book`, `auto`) is kept
+    current, and the update only applies while it still is
+    (`WHERE source = 'renewal_book' AND match_status = 'auto'`).
+  - A manual, Bukku-linked or confirmed profile is never overwritten: only
+    its empty fields are filled (`CASE WHEN col IS NULL OR col = ''`), and
+    every field where the book differs is reported.
+  - A blank in the book never clears a stored value. When an FID's rows
+    disagree, the profile is skipped and reported.
+  - Open documents are refreshed (`refreshOpenDocuments`).
+- **Ship-to.** Shipping Address fills `outlet_subscriptions.ship_to_address`
+  (migration 045). It is set when different and never cleared. The POS sync
+  never writes it.
+- **Commit.**
+  1. The dry run returns the file's SHA-256. Commit refuses a file that does
+     not match it (409).
+  2. A MySQL named lock (`GET_LOCK('sims:renewal-book-import', 0)`) allows one
+     commit at a time.
+  3. A `renewal_book_imports` row is written (`running`, empty `rows_json`).
+  4. Each franchise with work runs in its own transaction: `lockFranchise`,
+     then re-read its state and plan it again, then write. Writes are decided
+     on fresh data, not on the dry run's snapshot. A franchise that fails
+     rolls back alone, and its rows become errors.
+  5. Each franchise's row outcomes are appended to the run's `rows_json`
+     inside its transaction, so what is saved and what is recorded commit
+     together. A failed franchise's rows are appended after its rollback.
+  6. The run row ends `completed` with counts and every row, or `failed` with
+     the error. A run left `running` for more than an hour reads as
+     *interrupted* when the page loads; its saved rows can still be opened,
+     and running the same book again finishes the rest. A completed run with
+     rolled-back franchises shows *Completed with errors*.
+- **Idempotency.** The plan is a diff, so committing a book that has already
+  been applied produces no operations, and every row reads *Unchanged*. A test
+  re-plans the state a plan produced to check this.
+- **Access.** There is no new key, because the import does in bulk what four
+  keys already govern.
+  - Page, dry run and past runs: `plans/manage`.
+  - Commit: `plans/manage`, `billing-profiles/manage`,
+    `subscriptions/manage` and `/contacts`.
+  - Approving prices: the commit keys plus `plans/approve-override`.
+  - The rules are in `book-import-access.ts` and tested.
+- **Schema.** Migration 045 adds `renewal_book_imports` and
+  `outlet_subscriptions.ship_to_address`, and widens
+  `renewal_billing_profiles.source`. It runs after 046 and 047 are in place:
+  046 adds `activity_set_by` and `renewal_subscription_events`, which the
+  import writes. `schema.sql` is not changed, because it is the snapshot at
+  migration 025. As with migrations 030–046, these tables reach a fresh
+  database through the migrations.
 
 ## Milestones
 

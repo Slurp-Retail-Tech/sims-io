@@ -12,14 +12,18 @@ import getPool, { type Queryable } from "../db.ts"
 import { enqueueJobRun } from "../job-runner.ts"
 import { RENEWAL_DISPATCH_JOB_TYPE } from "../job-types.ts"
 import { createLogger } from "../logger.ts"
-import { planDispatches } from "./dispatch-plan.ts"
+import { dropWhatsapp, planDispatches, REMINDER_TYPES, whatsappReminderSkip } from "./dispatch-plan.ts"
 import type { DispatchType } from "./dispatch-plan.ts"
 import { enqueueDispatches } from "./dispatches.ts"
-import { getInvoiceById, loadInvoiceItems } from "./invoices.ts"
+import { getInvoiceById, loadInvoiceItems, recordEvent } from "./invoices.ts"
+import { loadLineContexts } from "./line-contexts.ts"
+import { getTemplate } from "./message-templates.ts"
 import { resolveGroupRenewalPic, resolveRenewalPic } from "./pic-resolution.ts"
 import type { ResolvedRecipient } from "./pic-resolution.ts"
 import { loadRenewalDirectory } from "./renewal-contacts.ts"
 import { loadRenewalSettings } from "./settings.ts"
+import type { RenewalSettings } from "./settings.ts"
+import { termsLimitedByAgreedPrice } from "./term-change.ts"
 
 const log = createLogger("renewal:dispatch-enqueue")
 
@@ -44,11 +48,30 @@ export async function queueRenewalMessages(
     if (!settings.dispatchEnabled) {
       return 0
     }
-    const planned = planDispatches(input.dispatchType, input.recipients, { payerEmail: input.payerEmail })
-    if (planned.length === 0) {
-      return 0
+    const plan = planDispatches(input.dispatchType, input.recipients, { payerEmail: input.payerEmail })
+    // The approved WhatsApp reminder may offer a term this invoice cannot
+    // take: then no WhatsApp row is queued, and the timeline says why.
+    const skipReason = await whatsappSkipFor(input.invoiceId, input.dispatchType, settings, db)
+    const { planned, skipped } = dropWhatsapp(plan, skipReason)
+    if (skipped.length > 0) {
+      log.info(skipReason ?? "WhatsApp skipped", {
+        invoiceId: input.invoiceId,
+        dispatchType: input.dispatchType,
+        recipients: skipped.length,
+      })
     }
-    const queued = await enqueueDispatches(input.invoiceId, planned, input.requestedByUserId ?? null, db)
+    const queued =
+      planned.length > 0 ? await enqueueDispatches(input.invoiceId, planned, input.requestedByUserId ?? null, db) : 0
+    // On the timeline once per reminder: when its email rows are first queued,
+    // or every time when nobody has email (the merchant then gets nothing).
+    if (skipped.length > 0 && (queued > 0 || planned.length === 0)) {
+      await recordEvent(db, input.invoiceId, "whatsapp_reminder_skipped", input.requestedByUserId ?? null, {
+        dispatchType: input.dispatchType,
+        recipients: skipped.map((row) => row.recipientName),
+        emailRows: planned.filter((row) => row.status === "queued").length,
+        reason: skipReason,
+      })
+    }
     if (queued > 0) {
       // The tick claims it within a minute.
       await enqueueJobRun(db, {
@@ -65,6 +88,36 @@ export async function queueRenewalMessages(
     })
     return 0
   }
+}
+
+/**
+ * Why tonight's WhatsApp rows for this message are not queued, or null. Only
+ * reminders whose approved body offers a term choice are checked; the rule
+ * is `whatsappReminderSkip`.
+ */
+async function whatsappSkipFor(
+  invoiceId: string,
+  dispatchType: DispatchType,
+  settings: RenewalSettings,
+  db: Queryable
+): Promise<string | null> {
+  if (!REMINDER_TYPES.includes(dispatchType)) {
+    return null
+  }
+  const template = getTemplate(dispatchType)
+  if (!template.whatsappOffersTermChoice) {
+    return null
+  }
+  const invoice = await getInvoiceById(invoiceId, db)
+  if (!invoice) {
+    return null
+  }
+  const lines = await loadLineContexts(invoice, await loadInvoiceItems(invoiceId, db), db)
+  return whatsappReminderSkip({
+    template,
+    v3Enabled: settings.whatsappV3TemplatesEnabled,
+    termsLimitedByAgreedPrice: termsLimitedByAgreedPrice(lines),
+  })
 }
 
 /**

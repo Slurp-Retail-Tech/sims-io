@@ -35,7 +35,9 @@ import { useToast } from "@/components/toast-provider"
 import { addressLines, registrationLine } from "@/lib/renewal/document-content"
 import { INVOICE_STATUS_HELP } from "@/lib/renewal/help-text"
 import { nonRenewalLabel } from "@/lib/renewal/non-renewal"
+import { offlinePaymentRefusal } from "@/lib/renewal/offline-payment-rules"
 import type { BillToDetails } from "@/lib/renewal/document-content"
+import type { TermOption } from "@/lib/renewal/term-change"
 import { cn } from "@/lib/utils"
 
 import { NonRenewalDialog } from "../../non-renewal-dialog"
@@ -298,6 +300,16 @@ function describeEvent(event: Event, invoice: Invoice): TimelineEntry {
       return { ...base, title: "Payer email re-send requested", tone: "amber", detail: String(payload.to ?? "") }
     case "dispatch_resend_requested":
       return { ...base, title: "Message resend requested", tone: "amber", detail: `${plural(Number(payload.recipients ?? 0), "recipient")}` }
+    case "whatsapp_reminder_skipped": {
+      const type = String(payload.dispatchType ?? "") as Dispatch["dispatchType"]
+      const emailRows = Number(payload.emailRows ?? 0)
+      return {
+        ...base,
+        title: `${DISPATCH_LABEL[type] ?? "Reminder"} · WhatsApp skipped`,
+        tone: "amber",
+        detail: `${String(payload.reason ?? "")}. ${emailRows > 0 ? `Sent by email only (${plural(emailRows, "recipient")}).` : "Nobody on this invoice has email, so this reminder reaches no one."}`,
+      }
+    }
     case "post_payment_retry_requested":
       return { ...base, title: "Post-payment steps queued again", tone: "amber", detail: "" }
     case "payment_session_reset":
@@ -368,6 +380,7 @@ export function InvoiceDetailView({
   const [callbacks, setCallbacks] = React.useState<Callback[]>([])
   const [dispatches, setDispatches] = React.useState<Dispatch[]>([])
   const [proofs, setProofs] = React.useState<Proof[]>([])
+  const [termOptions, setTermOptions] = React.useState<TermOption[]>([])
   const [reasonTarget, setReasonTarget] = React.useState<NonRenewalTarget | null>(null)
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState<string | null>(null)
@@ -393,6 +406,7 @@ export function InvoiceDetailView({
         callbacks?: Callback[]
         dispatches?: Dispatch[]
         proofs?: Proof[]
+        termOptions?: TermOption[] | null
       }
       setInvoice(payload.invoice)
       setItems(payload.items ?? [])
@@ -404,6 +418,7 @@ export function InvoiceDetailView({
       setCallbacks(payload.callbacks ?? [])
       setDispatches(payload.dispatches ?? [])
       setProofs(payload.proofs ?? [])
+      setTermOptions(payload.termOptions ?? [])
       setError(null)
     } catch (loadError) {
       setInvoice(null)
@@ -527,7 +542,8 @@ export function InvoiceDetailView({
   const renewalLink = invoice.renewalToken ? `/renew/${invoice.renewalToken}` : null
   const isPaid = invoice.status === "paid"
   const documentName = invoice.issuedAs === "quotation" ? "Quotation" : "Proforma"
-  const canMarkPaid = canManage && invoice.documentType === "proforma" && !["paid", "cancelled", "superseded"].includes(invoice.status)
+  // payment_pending included: it is how a gateway amount mismatch is settled.
+  const canMarkPaid = canManage && offlinePaymentRefusal(invoice) === null
   const postPaymentIncomplete =
     isPaid &&
     invoice.documentType === "proforma" &&
@@ -1012,11 +1028,12 @@ export function InvoiceDetailView({
             <DialogTitle>Override term</DialogTitle>
             <DialogDescription>
               Reprices every line on the chosen term and re-renders the document. An open payment session is
-              superseded because the amount changes.
+              superseded only when the term is applied, because the amount changes; a refused term changes nothing.
             </DialogDescription>
           </DialogHeader>
           <TermPicker
             current={term}
+            options={termOptions}
             currency={invoice.currencyCode}
             disabled={busy}
             onPick={(next) => void runAction({ action: "set_term", term: next }, `Term set to ${TERM_LABEL[next]}.`)}
@@ -1073,37 +1090,83 @@ export function InvoiceDetailView({
   )
 }
 
+const TERM_REFUSAL_LABEL: Record<NonNullable<TermOption["refusal"]>, string> = {
+  not_payable: "the invoice can no longer be changed",
+  term_unavailable: "not priced for every outlet",
+  agreed_term_only: "an outlet's agreed price is for the other term only",
+  requires_approval: "the repriced line needs override approval",
+  no_plan: "a line no longer resolves to a plan",
+}
+
+function refusalLabel(option: TermOption): string {
+  if (option.refusal === "agreed_term_only") {
+    // Two terms: the agreed price covers the one this option is not.
+    const covered = option.term === "annually" ? "bi_annually" : "annually"
+    return `an outlet's agreed price is for ${TERM_LABEL[covered]} only`
+  }
+  return option.refusal ? TERM_REFUSAL_LABEL[option.refusal] : ""
+}
+
 function TermPicker({
   current,
+  options,
+  currency,
   disabled,
   onPick,
 }: {
   current: string
+  /** From the invoice API, decided by the same rule as the switch itself. */
+  options: TermOption[]
   currency: string
   disabled: boolean
   onPick: (term: "annually" | "bi_annually") => void
 }) {
-  const [term, setTerm] = React.useState<"annually" | "bi_annually">(current === "bi_annually" ? "annually" : "bi_annually")
+  const choices = options.filter((option) => !option.current && option.refusal === null)
+  const refused = options.filter((option) => option.refusal !== null)
+  const [term, setTerm] = React.useState<"annually" | "bi_annually" | null>(choices[0]?.term ?? null)
+  const picked = choices.find((option) => option.term === term) ?? null
   return (
     <div className="grid gap-4 py-2">
       <div className="grid gap-2">
         <Label htmlFor="overrideTerm">New term</Label>
-        <Select value={term} onValueChange={(value) => setTerm(value as "annually" | "bi_annually")}>
-          <SelectTrigger id="overrideTerm" className="w-full">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="annually" disabled={current === "annually"}>1 year{current === "annually" ? " (current)" : ""}</SelectItem>
-            <SelectItem value="bi_annually" disabled={current === "bi_annually"}>6 months{current === "bi_annually" ? " (current)" : ""}</SelectItem>
-          </SelectContent>
-        </Select>
+        {choices.length > 0 ? (
+          <Select value={term ?? undefined} onValueChange={(value) => setTerm(value as "annually" | "bi_annually")}>
+            <SelectTrigger id="overrideTerm" className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {options.map((option) => (
+                <SelectItem key={option.term} value={option.term} disabled={option.current || option.refusal !== null}>
+                  {TERM_LABEL[option.term] ?? option.term}
+                  {option.current ? " (current)" : ""}
+                  {option.refusal ? " (not available)" : ""}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : (
+          <p className="text-sm">This invoice cannot take another term.</p>
+        )}
+        {picked && picked.totalMinor !== null ? (
+          <p className="text-xs">New total {money(picked.totalMinor, currency)}</p>
+        ) : null}
+        {refused.length > 0 ? (
+          <ul className="text-muted-foreground list-disc pl-4 text-xs">
+            {refused.map((option) => (
+              <li key={option.term}>
+                {TERM_LABEL[option.term] ?? option.term}: {refusalLabel(option)}
+              </li>
+            ))}
+          </ul>
+        ) : null}
         <p className="text-muted-foreground text-xs">
-          The term is refused if any line has no price on it, or if the repriced line would need override approval.
+          A term is offered only if every line can be priced on it, no outlet&apos;s agreed price is for the other term
+          only, and no repriced line would need override approval.
         </p>
       </div>
       <DialogFooter>
-        <Button size="sm" disabled={disabled || term === current} onClick={() => onPick(term)}>
-          {disabled ? "Applying…" : `Apply ${TERM_LABEL[term]}`}
+        <Button size="sm" disabled={disabled || !picked || term === current} onClick={() => picked && onPick(picked.term)}>
+          {disabled ? "Applying…" : picked ? `Apply ${TERM_LABEL[picked.term]}` : "Apply"}
         </Button>
       </DialogFooter>
     </div>
@@ -1599,12 +1662,24 @@ function DocumentsCard({ invoice, taxInvoice, isPaid }: { invoice: Invoice; taxI
  */
 function BillToCard({ invoice }: { invoice: Invoice }) {
   const details = invoice.billTo
+  // The PIC is snapshotted beside the profile, so a document may carry one
+  // with no profile behind it: the profile is what the link edits.
+  const hasProfileDetails = Boolean(
+    details?.legalName ||
+      details?.registrationNo ||
+      details?.oldRegistrationNo ||
+      details?.tin ||
+      details?.sstNo ||
+      details?.street
+  )
   const lines = details
     ? [
         registrationLine(details),
         details.tin ? `TIN ${details.tin}` : null,
         details.sstNo ? `SST ${details.sstNo}` : null,
+        details.picName?.trim() ?? null,
         ...addressLines(details),
+        details.picPhone?.trim() ?? null,
       ].filter((line): line is string => Boolean(line))
     : []
   const open = !["paid", "cancelled", "superseded", "lapsed"].includes(invoice.status) && invoice.documentType === "proforma"
@@ -1620,7 +1695,7 @@ function BillToCard({ invoice }: { invoice: Invoice }) {
         <CardAction>
           <Button variant="ghost" size="sm" asChild>
             <Link href={`/renewal-retention/billing-profiles?q=${encodeURIComponent(invoice.franchiseId)}`}>
-              {details ? "Edit billing profile" : "Add billing profile"}
+              {hasProfileDetails ? "Edit billing profile" : "Add billing profile"}
             </Link>
           </Button>
         </CardAction>
@@ -1633,12 +1708,13 @@ function BillToCard({ invoice }: { invoice: Invoice }) {
               <span key={index}>{line}</span>
             ))}
           </div>
-        ) : (
+        ) : null}
+        {!hasProfileDetails ? (
           <p className="text-muted-foreground mt-1 text-xs">
             No billing profile yet, so only the company name prints. Import the Bukku contacts or add the SSM and TIN by
             hand.
           </p>
-        )}
+        ) : null}
         {details?.bukkuContactCode ? (
           <div className="text-muted-foreground mt-2 text-xs">
             Bukku contact <span className="font-mono">{details.bukkuContactCode}</span>

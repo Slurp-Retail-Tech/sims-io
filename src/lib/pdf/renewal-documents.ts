@@ -21,6 +21,9 @@ import { COLORS, PdfWriter, embedStandardFonts, wrapText } from "./layout.ts"
 
 export type RenewalDocumentKind = DocumentKind
 
+const HOW_TO_PAY_WITHOUT_TERMS =
+  "Open the secure renewal link below to review the outlets and pay online. The licence extends automatically once payment is confirmed."
+
 export type RenewalDocument = {
   kind: DocumentKind
   /** Used in the PDF title and footer. */
@@ -31,6 +34,11 @@ export type RenewalDocument = {
   seller: { name: string; lines: readonly string[] }
   /** The merchant-facing link, printed on a proforma so a paper copy still pays. */
   payLink?: string | null
+  /**
+   * The HOW TO PAY sentence over the link, naming only the terms the invoice
+   * can take (see `howToPayText`). Without it the sentence names no term.
+   */
+  howToPay?: string | null
   /** A line under the totals: what a paid document confirms. */
   closingNote?: string | null
   /** PNG bytes of the Slurp logo, drawn top left as on the page. Optional. */
@@ -164,11 +172,10 @@ export async function renderRenewalDocument(document: RenewalDocument): Promise<
     writer.rule()
     writer.moveDown(10)
     sectionLabel(writer, "HOW TO PAY")
-    writer.paragraph(
-      "Open the secure renewal link below to review the outlets, choose a 1-year or 6-month term and pay online. The licence extends automatically once payment is confirmed.",
-      writer.left,
-      { size: SIZE.body, color: COLORS.muted }
-    )
+    writer.paragraph(document.howToPay ?? HOW_TO_PAY_WITHOUT_TERMS, writer.left, {
+      size: SIZE.body,
+      color: COLORS.muted,
+    })
     writer.moveDown(2)
     writer.paragraph(document.payLink, writer.left, { size: SIZE.body, color: COLORS.accent })
     writer.moveDown(10)
@@ -179,7 +186,26 @@ export async function renderRenewalDocument(document: RenewalDocument): Promise<
     writer.moveDown(10)
   }
 
+  // --- Remarks: how to pay by bank transfer ------------------------------------
+  // Beside the online block, not instead of it: online payment is live, and a
+  // merchant who still transfers needs the account to transfer to.
+  if (content.remarksLines.length > 0) {
+    writer.ensureSpace(sectionLeadHeight(writer, content.remarksLines, SIZE.body, SIZE.body * 1.5))
+    writer.rule()
+    writer.moveDown(10)
+    sectionLabel(writer, "REMARKS")
+    for (const line of content.remarksLines) {
+      writer.paragraph(line, writer.left, {
+        size: SIZE.body,
+        color: COLORS.muted,
+        lineHeight: SIZE.body * 1.5,
+      })
+    }
+    writer.moveDown(10)
+  }
+
   // --- Terms & conditions -------------------------------------------------------
+  writer.ensureSpace(sectionLeadHeight(writer, content.termsLines, SIZE.small, SIZE.small * 1.45))
   writer.rule()
   writer.moveDown(10)
   sectionLabel(writer, "TERMS & CONDITIONS")
@@ -205,6 +231,30 @@ async function embedLogo(doc: PDFDocument, bytes: Uint8Array | null | undefined)
     // A logo that will not decode must not cost the merchant their document.
     return null
   }
+}
+
+/** Rule, gap and label above a section's text, as drawn below. */
+const SECTION_HEAD_HEIGHT = 0.75 + 4 + 10 + SIZE.label * 1.9
+
+/**
+ * Height of a section's head plus its first two printed lines. Reserved
+ * before the rule, so a heading such as TERMS & CONDITIONS never sits alone
+ * at the foot of a page with its text overleaf (rehearsal B3).
+ */
+export function sectionLeadHeight(
+  writer: PdfWriter,
+  paragraphs: readonly string[],
+  size: number,
+  lineHeight: number,
+  keepLines = 2
+): number {
+  const width = writer.right - writer.left
+  let lines = 0
+  for (const paragraph of paragraphs) {
+    if (lines >= keepLines) break
+    lines += wrapText(paragraph, writer.fonts.regular, size, width).length
+  }
+  return SECTION_HEAD_HEIGHT + Math.min(lines, keepLines) * lineHeight
 }
 
 /** Small uppercase grey label, as the page sets "BILL TO" and the column heads. */
@@ -241,28 +291,30 @@ function totalRow(writer: PdfWriter, label: string, value: string): void {
 
 /**
  * The line items, laid out like the page's table: a light uppercase header,
- * then per outlet the description in bold with its outlet, period and any
- * adjustment beneath in grey, and quantity, unit price and amount on the
- * right. A row never splits across pages; the header repeats on a new page.
+ * then per outlet the description in bold with its outlet, address (grouped
+ * invoices only) and period beneath in grey, and quantity, unit price and
+ * amount on the right. A row never splits across pages; the header repeats on
+ * a new page.
  */
 function drawLineItems(writer: PdfWriter, lines: readonly DocumentLineRow[]): void {
-  const noWidth = 24
-  const qtyWidth = 30
+  const noWidth = 20
+  const qtyWidth = 26
   const moneyWidth = 82
-  const descX = writer.left + noWidth
-  const descWidth = writer.contentWidth - noWidth - qtyWidth - moneyWidth * 2 - 12
-  const qtyRight = descX + descWidth + 6 + qtyWidth
-  const priceRight = qtyRight + moneyWidth
   const amountRight = writer.right
+  const priceRight = amountRight - moneyWidth
+  const qtyRight = priceRight - moneyWidth
+  const descX = writer.left + noWidth
+  const descWidth = qtyRight - qtyWidth - descX - 4
 
   const header = () => {
     const top = writer.y
     sectionLabel(writer, "NO.", writer.left)
-    for (const [label, right, width] of [
+    const columns: Array<[string, number, number]> = [
       ["QTY", qtyRight, qtyWidth],
       ["U/PRICE", priceRight, moneyWidth],
       ["AMT", amountRight, moneyWidth],
-    ] as const) {
+    ]
+    for (const [label, right, width] of columns) {
       writer.y = top
       writer.line(label, right - width, { size: SIZE.label, color: COLORS.muted, width, align: "right", lineHeight: SIZE.label * 1.9 })
     }
@@ -277,7 +329,7 @@ function drawLineItems(writer: PdfWriter, lines: readonly DocumentLineRow[]): vo
   const subLineHeight = SIZE.small * 1.45
 
   for (const line of lines) {
-    const subLines = [line.outlet, line.duration, line.adjustmentNote].filter((text): text is string => Boolean(text))
+    const subLines = [line.outlet, line.address, line.duration].filter((text): text is string => Boolean(text))
     const descLines = wrapText(line.description, writer.fonts.bold, SIZE.body, descWidth).length
     const subCount = subLines.reduce(
       (count, text) => count + wrapText(text, writer.fonts.regular, SIZE.small, descWidth).length,

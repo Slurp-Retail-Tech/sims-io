@@ -58,7 +58,48 @@ export type ActionFact = {
   ageDays: number
 }
 
-const LIVE = new Set(["issued", "sent", "payment_pending", "paid"])
+/**
+ * Statuses that do not count as a raised invoice: replaced or voided.
+ *
+ * Every other proforma counts from the moment the cycle or a person creates
+ * it, drafts included. Drafts are not issued until someone clicks Issue, but
+ * their link works, reminders go out and merchants pay them, so leaving them
+ * out made the funnel read 3 raised while 68 proformas existed (rehearsal
+ * B4). A lapsed proforma was raised too; it simply was not paid.
+ */
+export const NOT_RAISED_STATUSES = ["cancelled", "superseded"] as const
+
+/** Whether an invoice in this status counts as raised (see `NOT_RAISED_STATUSES`). */
+export function isRaisedInvoice(status: string): boolean {
+  return !(NOT_RAISED_STATUSES as readonly string[]).includes(status)
+}
+
+/** `NOT_RAISED_STATUSES` as a quoted SQL list, for a `status NOT IN (...)` filter. */
+export function notRaisedStatusSql(): string {
+  return NOT_RAISED_STATUSES.map((status) => `'${status}'`).join(", ")
+}
+
+/**
+ * The Overview funnel's raised, opened, reminded and sessions stages as SQL
+ * over `renewal_invoices i`. Every stage counts raised invoices only, the
+ * same set `engagementMetrics` uses for Analytics, so a later stage can never
+ * read more than raised and the two screens agree. No placeholders.
+ */
+export function overviewFunnelStagesSql(): string {
+  const raised = `i.status NOT IN (${notRaisedStatusSql()})`
+  return [
+    `SUM(${raised}) AS raised`,
+    `SUM(${raised} AND i.open_count > 0) AS opened`,
+    `SUM(${raised} AND EXISTS (SELECT 1 FROM renewal_dispatches d
+                    WHERE d.invoice_id = i.id AND d.status = 'sent'
+                      AND d.dispatch_type IN ('reminder_first','reminder_second','reminder_final'))) AS reminded`,
+    `SUM(${raised} AND EXISTS (SELECT 1 FROM renewal_payment_sessions s
+                    WHERE s.invoice_id = i.id AND s.cap_session_number IS NOT NULL)) AS sessions`,
+  ].join(",\n         ")
+}
+
+const raisedOnly = (invoices: readonly InvoiceFact[]): InvoiceFact[] =>
+  invoices.filter((invoice) => isRaisedInvoice(invoice.status))
 
 export function percent(numerator: number, denominator: number): number | null {
   if (denominator === 0) {
@@ -108,7 +149,7 @@ export function renewalMetrics(cohort: readonly CohortOutlet[], invoices: readon
   const renewed = renewable.filter((outlet) => outlet.state === "renewed")
   const nonRenewed = renewable.filter((outlet) => outlet.state === "non_renewed")
   const paid = invoices.filter((invoice) => invoice.status === "paid")
-  const live = invoices.filter((invoice) => LIVE.has(invoice.status))
+  const raised = raisedOnly(invoices)
   const potentialMinor = renewable.reduce((sum, outlet) => sum + (outlet.priceMinor ?? 0), 0)
   const collectedMinor = paid.reduce((sum, invoice) => sum + invoice.totalMinor, 0)
   return {
@@ -124,7 +165,7 @@ export function renewalMetrics(cohort: readonly CohortOutlet[], invoices: readon
       annually: paid.filter((invoice) => invoice.billingPlanSelected === "annually").length,
       biAnnually: paid.filter((invoice) => invoice.billingPlanSelected === "bi_annually").length,
     },
-    groupedShare: percent(live.filter((invoice) => invoice.isGrouped).length, live.length),
+    groupedShare: percent(raised.filter((invoice) => invoice.isGrouped).length, raised.length),
   }
 }
 
@@ -188,24 +229,24 @@ export type EngagementMetrics = {
 }
 
 export function engagementMetrics(invoices: readonly InvoiceFact[]): EngagementMetrics {
-  const live = invoices.filter((invoice) => LIVE.has(invoice.status))
-  const opened = live.filter((invoice) => invoice.openCount > 0)
+  const raised = raisedOnly(invoices)
+  const opened = raised.filter((invoice) => invoice.openCount > 0)
   const paidAfterOpen = opened.filter((invoice) => invoice.status === "paid")
-  const hours = live
+  const hours = raised
     .map((invoice) => hoursBetween(invoice.createdAt, invoice.firstOpenedAt))
     .filter((value): value is number => value !== null && value >= 0)
   return {
-    invoicesRaised: live.length,
+    invoicesRaised: raised.length,
     opened: opened.length,
-    openRate: percent(opened.length, live.length),
-    neverOpened: live.length - opened.length,
+    openRate: percent(opened.length, raised.length),
+    neverOpened: raised.length - opened.length,
     paidAfterOpen: paidAfterOpen.length,
     linkToPaymentRate: percent(paidAfterOpen.length, opened.length),
     medianHoursToFirstOpen: median(hours),
-    sessionsStarted: live.filter((invoice) => invoice.hasSession).length,
-    reminded: live.filter((invoice) => invoice.reminded).length,
-    remindedRate: percent(live.filter((invoice) => invoice.reminded).length, live.length),
-    messagesFailed: live.reduce((sum, invoice) => sum + (invoice.messagesFailed ?? 0), 0),
+    sessionsStarted: raised.filter((invoice) => invoice.hasSession).length,
+    reminded: raised.filter((invoice) => invoice.reminded).length,
+    remindedRate: percent(raised.filter((invoice) => invoice.reminded).length, raised.length),
+    messagesFailed: raised.reduce((sum, invoice) => sum + (invoice.messagesFailed ?? 0), 0),
   }
 }
 

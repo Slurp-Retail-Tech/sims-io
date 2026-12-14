@@ -15,7 +15,7 @@
 
 import { buildGroupKey } from "./invoice-build.ts"
 import type { DueSubscription, PricedLine } from "./invoice-build.ts"
-import { resolvePlanForOutlet, resolvePriceForLine } from "./plan-resolution.ts"
+import { agreedTermRefusal, resolvePlanForOutlet, resolvePriceForLine } from "./plan-resolution.ts"
 import type { AssignmentRecord, BillingTerm, PlanRecord } from "./plan-resolution.ts"
 
 export type OutletPricing =
@@ -48,11 +48,18 @@ export function priceOutletForTerm(input: {
   if (!plan) {
     return { ok: false, reason: "The assigned plan no longer exists." }
   }
+  // An agreed price is offered only on the terms it covers, and every outlet
+  // of a document must price on its term, so one such outlet keeps a grouped
+  // document off the other term: raise those outlets on a separate document.
+  const agreedOnly = agreedTermRefusal(resolution.assignment, term)
+  if (agreedOnly) {
+    return { ok: false, reason: agreedOnly }
+  }
   const price = resolvePriceForLine({ plan, assignment: resolution.assignment, term, thresholdPercent })
   if (price.status === "plan_missing_term_price") {
     return { ok: false, reason: `${plan.planName} has no ${term === "annually" ? "1-year" : "6-month"} price.` }
   }
-  if (price.requiresApproval) {
+  if (price.awaitingApproval) {
     return { ok: false, reason: "Its price varies from the catalog beyond the threshold and needs approval." }
   }
   return {

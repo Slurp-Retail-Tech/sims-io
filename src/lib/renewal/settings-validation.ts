@@ -8,7 +8,14 @@
  * Pure and runtime-free so the rules are unit-tested under `node --test`.
  */
 
+import { validateScopeInput } from "./cycle-scope.ts"
+import { isValidNumberPrefix } from "./numbering.ts"
 import type { BillingTerm } from "./plan-resolution.ts"
+import {
+  parsePosClosedStatuses,
+  POS_CLOSED_STATUS_MAX_COUNT,
+  POS_CLOSED_STATUS_MAX_LENGTH,
+} from "./subscription-sync.ts"
 
 export type SettingsPatchInput = {
   reminderOffsets?: unknown
@@ -24,6 +31,7 @@ export type SettingsPatchInput = {
   maxSessionRetries?: unknown
   receiptPollCeilingSeconds?: unknown
   respondioWhatsappChannelId?: unknown
+  whatsappV3TemplatesEnabled?: unknown
   bukkuDescriptionFormat?: unknown
   bukkuAccountCode?: unknown
   bukkuTaxCode?: unknown
@@ -32,6 +40,16 @@ export type SettingsPatchInput = {
   sellerRegistrationNo?: unknown
   sellerAddress?: unknown
   sellerContact?: unknown
+  paymentTerm?: unknown
+  bankTransferRemarks?: unknown
+  defaultSalesAgent?: unknown
+  // Pilot controls (migration 046).
+  cycleScopeExpiryFrom?: unknown
+  cycleScopeFranchiseIds?: unknown
+  proformaNumberPrefix?: unknown
+  quotationNumberPrefix?: unknown
+  taxInvoiceNumberPrefix?: unknown
+  posClosedStatuses?: unknown
 }
 
 export type SettingsPatch = {
@@ -48,6 +66,7 @@ export type SettingsPatch = {
   maxSessionRetries?: number
   receiptPollCeilingSeconds?: number
   respondioWhatsappChannelId?: string | null
+  whatsappV3TemplatesEnabled?: boolean
   bukkuDescriptionFormat?: string | null
   bukkuAccountCode?: string | null
   bukkuTaxCode?: string | null
@@ -58,7 +77,31 @@ export type SettingsPatch = {
   sellerAddress?: string | null
   /** Newline-separated; phone, email, website, one per line. */
   sellerContact?: string | null
+  /** Printed in the meta block, e.g. NET30. Null prints no row. */
+  paymentTerm?: string | null
+  /** Bank transfer details for the remarks block. Newline-separated; null hides it. */
+  bankTransferRemarks?: string | null
+  /** The sales agent named on every document, unless the franchise names its own. */
+  defaultSalesAgent?: string | null
+  // Pilot controls (migration 046).
+  cycleScopeExpiryFrom?: string | null
+  cycleScopeFranchiseIds?: string[]
+  proformaNumberPrefix?: string
+  quotationNumberPrefix?: string
+  taxInvoiceNumberPrefix?: string
+  posClosedStatuses?: string[]
 }
+
+/** What the cross-field rules need from the settings as they stand. */
+export type CurrentSettingsForValidation = {
+  reminderOffsets: number[]
+  readinessWindowDays: number
+  proformaNumberPrefix: string
+  quotationNumberPrefix: string
+  taxInvoiceNumberPrefix: string
+}
+
+const PREFIX_FIELDS = ["proformaNumberPrefix", "quotationNumberPrefix", "taxInvoiceNumberPrefix"] as const
 
 export type FieldError = { field: string; message: string }
 
@@ -165,7 +208,17 @@ function optionalLines(
   return lines.length ? lines.join("\n") : null
 }
 
-export function validateSettingsPatch(input: SettingsPatchInput): SettingsValidation {
+/**
+ * `current` is the settings as saved, for the rules that compare one field
+ * with another: the readiness window must reach the furthest reminder offset,
+ * and the three number prefixes must differ. Each rule runs only when the
+ * patch touches one of its fields, so an environment already outside a rule
+ * can still save unrelated changes.
+ */
+export function validateSettingsPatch(
+  input: SettingsPatchInput,
+  current?: CurrentSettingsForValidation
+): SettingsValidation {
   const errors: FieldError[] = []
   const patch: SettingsPatch = {}
 
@@ -219,6 +272,14 @@ export function validateSettingsPatch(input: SettingsPatchInput): SettingsValida
       patch.dispatchEnabled = input.dispatchEnabled
     } else {
       errors.push({ field: "dispatchEnabled", message: "On or off." })
+    }
+  }
+
+  if (input.whatsappV3TemplatesEnabled !== undefined) {
+    if (typeof input.whatsappV3TemplatesEnabled === "boolean") {
+      patch.whatsappV3TemplatesEnabled = input.whatsappV3TemplatesEnabled
+    } else {
+      errors.push({ field: "whatsappV3TemplatesEnabled", message: "On or off." })
     }
   }
 
@@ -296,8 +357,129 @@ export function validateSettingsPatch(input: SettingsPatchInput): SettingsValida
     if (value !== undefined) patch.sellerContact = value
   }
 
+  // What the finance team's manual proforma adds: a payment term, a named
+  // sales agent, and bank transfer details for merchants who do not pay
+  // online. Every one of them is optional, and an empty value prints nothing.
+  if (input.paymentTerm !== undefined) {
+    const value = optionalText(input.paymentTerm, "paymentTerm", 40, errors)
+    if (value !== undefined) patch.paymentTerm = value
+  }
+  if (input.defaultSalesAgent !== undefined) {
+    const value = optionalText(input.defaultSalesAgent, "defaultSalesAgent", 120, errors)
+    if (value !== undefined) patch.defaultSalesAgent = value
+  }
+  if (input.bankTransferRemarks !== undefined) {
+    const value = optionalLines(input.bankTransferRemarks, "bankTransferRemarks", 1000, 8, errors)
+    if (value !== undefined) patch.bankTransferRemarks = value
+  }
+  // Pilot controls (migration 046): the cycle scope, the number prefixes, and
+  // the rules that compare fields with each other.
+  const scope = validateScopeInput(
+    { expiryFrom: input.cycleScopeExpiryFrom, franchiseIds: input.cycleScopeFranchiseIds },
+    errors
+  )
+  if (scope.expiryFrom !== undefined) patch.cycleScopeExpiryFrom = scope.expiryFrom
+  if (scope.franchiseIds !== undefined) patch.cycleScopeFranchiseIds = scope.franchiseIds
+
+  for (const field of PREFIX_FIELDS) {
+    const raw = input[field]
+    if (raw === undefined) continue
+    const value = typeof raw === "string" ? raw.trim().toUpperCase() : raw
+    if (isValidNumberPrefix(value)) {
+      patch[field] = value
+    } else {
+      errors.push({ field, message: "Use 2 to 6 letters, A to Z." })
+    }
+  }
+
+  if (input.posClosedStatuses !== undefined) {
+    const value = validatePosClosedStatuses(input.posClosedStatuses, errors)
+    if (value !== undefined) patch.posClosedStatuses = value
+  }
+
+  if (errors.length === 0 && current) {
+    errors.push(...crossFieldErrors(patch, current))
+  }
+
   if (errors.length > 0) {
     return { ok: false, errors }
   }
   return { ok: true, patch }
+}
+
+/**
+ * The POS statuses that switch an outlet off for renewals.
+ *
+ * Typed one per line or separated by commas (not spaces: a POS status may be
+ * two words). Blank clears the list, which is the safe default: POS status then
+ * never switches anything off. Compared later trimmed and case-insensitive, so
+ * duplicates that differ only in case are dropped here.
+ */
+export function validatePosClosedStatuses(raw: unknown, errors: FieldError[]): string[] | undefined {
+  const field = "posClosedStatuses"
+  let items: unknown[]
+  if (raw === null) {
+    items = []
+  } else if (typeof raw === "string") {
+    items = raw.split(/[\n,;]+/)
+  } else if (Array.isArray(raw)) {
+    items = raw
+  } else {
+    errors.push({ field, message: "List the statuses, one per line." })
+    return undefined
+  }
+  if (items.some((item) => typeof item !== "string" && typeof item !== "number")) {
+    errors.push({ field, message: "List the statuses, one per line." })
+    return undefined
+  }
+  const statuses = parsePosClosedStatuses(items)
+  if (statuses.some((status) => status.length > POS_CLOSED_STATUS_MAX_LENGTH)) {
+    errors.push({ field, message: `Keep each status under ${POS_CLOSED_STATUS_MAX_LENGTH} characters.` })
+    return undefined
+  }
+  if (statuses.length > POS_CLOSED_STATUS_MAX_COUNT) {
+    errors.push({ field, message: `List ${POS_CLOSED_STATUS_MAX_COUNT} statuses or fewer.` })
+    return undefined
+  }
+  return statuses
+}
+
+/**
+ * The rules that need more than one field, judged on the patch laid over the
+ * saved settings.
+ *
+ * A readiness window shorter than the furthest offset means an outlet's first
+ * warning arrives on the night its proforma is due, which is what the window
+ * exists to prevent. Two document kinds on one prefix would share a counter
+ * and be told apart only by the heading.
+ */
+export function crossFieldErrors(
+  patch: SettingsPatch,
+  current: CurrentSettingsForValidation
+): FieldError[] {
+  const errors: FieldError[] = []
+
+  if (patch.reminderOffsets !== undefined || patch.readinessWindowDays !== undefined) {
+    const offsets = patch.reminderOffsets ?? current.reminderOffsets
+    const window = patch.readinessWindowDays ?? current.readinessWindowDays
+    const furthest = offsets.reduce((max, offset) => Math.max(max, offset), 0)
+    if (window < furthest) {
+      errors.push({
+        field: "readinessWindowDays",
+        message: `Make the readiness window at least ${furthest} days, the furthest reminder offset.`,
+      })
+    }
+  }
+
+  if (PREFIX_FIELDS.some((field) => patch[field] !== undefined)) {
+    const merged = PREFIX_FIELDS.map((field) => patch[field] ?? current[field])
+    PREFIX_FIELDS.forEach((field, index) => {
+      const shared = merged.filter((prefix) => prefix === merged[index]).length > 1
+      if (patch[field] !== undefined && shared) {
+        errors.push({ field, message: "Each document type needs its own prefix." })
+      }
+    })
+  }
+
+  return errors
 }

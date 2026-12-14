@@ -4,6 +4,8 @@
  * Written as an instruction rather than a diagnosis: the queue exists to be
  * worked, and "no plan assigned" is a label whereas "assign a plan" is a task.
  */
+import { PAYMENT_AMOUNT_MISMATCH_FIX } from "@/lib/renewal/offline-payment-rules"
+
 export const REASON_LABELS: Record<string, string> = {
   no_plan_assigned: "No plan assigned",
   plan_missing_term_price: "Plan has no price for this term",
@@ -43,7 +45,7 @@ export const REASON_FIXES: Record<string, string> = {
     "Add the missing detail, or switch that channel off for this contact.",
   missing_valid_until: "This outlet has no expiry date to renew from.",
   dispatch_failed: "Check the contact's details and resend.",
-  payment_amount_mismatch: "Review the payment against the invoice before acting.",
+  payment_amount_mismatch: PAYMENT_AMOUNT_MISMATCH_FIX,
   extension_failed:
     "The payment stands. Retry the extension once the cause is understood.",
   pos_push_failed:

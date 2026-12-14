@@ -71,16 +71,18 @@ async function handlePatch(request: NextRequest): Promise<Response> {
     return errorResponse("Invalid request body.", 400)
   }
 
-  const validation = validateSettingsPatch(body as SettingsPatchInput)
-  if (!validation.ok) {
-    return NextResponse.json(
-      { error: validation.errors[0]?.message ?? "Invalid settings.", errors: validation.errors },
-      { status: 422 }
-    )
-  }
-
   try {
+    // The saved settings, for the rules that compare one field with another
+    // (readiness window against the furthest offset, distinct prefixes).
     const before = await loadRenewalSettings()
+    const validation = validateSettingsPatch(body as SettingsPatchInput, before)
+    if (!validation.ok) {
+      return NextResponse.json(
+        { error: validation.errors[0]?.message ?? "Invalid settings.", errors: validation.errors },
+        { status: 422 }
+      )
+    }
+
     await saveRenewalSettings(validation.patch, auth.user.id)
     const settings = await loadRenewalSettings()
 

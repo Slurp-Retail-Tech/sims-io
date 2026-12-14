@@ -45,7 +45,7 @@ export function DocumentPreview({
   taxRatePercent,
   unsaved,
 }: {
-  draft: SellerSettings
+  draft: SellerSettings & { paymentTerm: string; bankTransferRemarks: string; defaultSalesAgent: string }
   fallback: SellerBlock
   /** The rate to show, from the form when it parses, otherwise the saved one. */
   taxRatePercent: number
@@ -57,7 +57,15 @@ export function DocumentPreview({
   const [today] = React.useState(() => todayInAppZone())
 
   const seller = previewSellerBlock(draft, fallback)
-  const content = buildDocumentContent(buildSampleDocumentSource(kind, { taxRatePercent, today }))
+  const content = buildDocumentContent(
+    buildSampleDocumentSource(kind, {
+      taxRatePercent,
+      today,
+      paymentTerm: draft.paymentTerm.trim() || null,
+      salesAgent: draft.defaultSalesAgent.trim() || null,
+      bankTransferRemarks: draft.bankTransferRemarks.trim() || null,
+    })
+  )
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
