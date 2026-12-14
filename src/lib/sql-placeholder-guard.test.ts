@@ -773,7 +773,7 @@ test("the placeholder-free helpers really have no placeholders", () => {
   }
 })
 
-test("every INSERT under src/ has as many values per tuple as columns", () => {
+test("every INSERT under src/ has as many values per tuple as columns", (t) => {
   const mismatches: string[] = []
   const unchecked: string[] = []
   const uncheckedPerFile = new Map<string, number>()
@@ -795,9 +795,8 @@ test("every INSERT under src/ has as many values per tuple as columns", () => {
       }
     })
   }
-  console.log(
-    `INSERT shape guard: ${checked} checked, ${unchecked.length} not checkable:\n  ${unchecked.join("\n  ")}`
-  )
+  t.diagnostic(`INSERT shape guard: ${checked} checked, ${unchecked.length} not checkable:`)
+  for (const entry of unchecked) t.diagnostic(`  ${entry}`)
   const overBudget = [...uncheckedPerFile]
     .filter(([file, count]) => count > (UNCHECKED_INSERT_BUDGET[file] ?? 0))
     .map(([file, count]) => `${file}: ${count} unchecked INSERTs, budget ${UNCHECKED_INSERT_BUDGET[file] ?? 0}`)
@@ -806,7 +805,7 @@ test("every INSERT under src/ has as many values per tuple as columns", () => {
   assert.deepEqual(overBudget, [])
 })
 
-test("every query passes one value per placeholder, and every statement it cannot check is listed", () => {
+test("every query passes one value per placeholder, and every statement it cannot check is listed", (t) => {
   const mismatches: string[] = []
   const skipped: string[] = []
   const skippedPerFile = new Map<string, number>()
@@ -827,9 +826,8 @@ test("every query passes one value per placeholder, and every statement it canno
       }
     }
   }
-  console.log(
-    `Placeholder/parameter guard: ${checked} checked, ${skipped.length} not checkable:\n  ${skipped.join("\n  ")}`
-  )
+  t.diagnostic(`Placeholder/parameter guard: ${checked} checked, ${skipped.length} not checkable:`)
+  for (const entry of skipped) t.diagnostic(`  ${entry}`)
   const overBudget = [...skippedPerFile]
     .filter(([file, count]) => count > (UNCHECKED_BUDGET[file] ?? 0))
     .map(([file, count]) => `${file}: ${count} unchecked, budget ${UNCHECKED_BUDGET[file] ?? 0}`)
