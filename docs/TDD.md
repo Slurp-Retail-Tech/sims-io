@@ -2204,7 +2204,13 @@ SIMS wins, and every disagreement is reported on its row.
 - **Approval at the scope that prices (4.50.1).** The invoice's precedence
   (`resolvePlanForOutlet`: the outlet's own assignment before the
   franchise's) is followed. Under a new franchise price the import's own
-  outlet assignments are ended; a person's matching outlet assignment that
+  outlet assignments are ended only when the franchise assignment they fall
+  back to, as it stands after the commit's writes and approvals, invoices at
+  the book's price (4.50.2); otherwise one at the book's price is kept and
+  one at another price is replaced at the outlet, and the row says the
+  franchise price is pending or rejected in SIMS. A rejected outlet price
+  that still decides the invoice is reported, and the franchise change and
+  agreed price are not claimed for that row; a person's matching outlet assignment that
   is pending, rejected or now over the threshold is kept and reported. A
   matching assignment of the import's own that is pending, or now over the
   threshold because the catalog or threshold moved (`not_required`), is
@@ -2325,10 +2331,21 @@ SIMS wins, and every disagreement is reported on its row.
     is unchanged (`buildOutletUpdate`); a staff edit since (pinned on, put on
     hold, reseller, ship-to) wins, the change is left out and the row reads
     "Changed in SIMS during the import, so left as is: …".
-  - Before writing, each franchise locks the catalog plans its writes price
-    from and the threshold row (`SELECT … FOR UPDATE`) and compares them with
-    what the commit checked the book against (`catalogDrift`); any change
-    rolls the franchise back and asks for a fresh dry run.
+  - Before writing, each franchise locks every catalog plan an outlet will be
+    priced from after its writes (`plansUsedBy`: new assignments, approvals,
+    and the franchise plan an outlet falls back to when its own price is
+    ended) and the threshold row (`SELECT … FOR UPDATE`), and compares them
+    with what the fresh plan decided on and what the commit checked the book
+    against (`catalogDrift`); any change rolls the franchise back and asks
+    for a fresh dry run. Ending an outlet price also locks the existing
+    franchise assignment it falls back to and requires its planned approval
+    status (4.50.2).
+  - Switching grouped invoicing on locks and re-reads the qualifying 2nd
+    Central outlets; if none is still on, Slurp-billed and off hold, the
+    write is skipped and the row says so (4.50.2).
+  - A change the executor leaves out is removed from the op, so the row and
+    summary never list it as made; a rolled-back row is not listed or counted
+    as an expiry difference (4.50.2).
   - Approvals and ends check the affected rows; zero (someone decided or
     ended it first) rolls the franchise back.
   - Every franchise, including one the preview planned nothing for, is

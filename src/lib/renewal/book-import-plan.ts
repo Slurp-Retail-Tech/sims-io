@@ -233,7 +233,17 @@ export type ImportOp =
       /** Approve on creation, as the person committing. */
       approve: boolean
     }
-  | { kind: "deactivate_assignment"; assignmentId: string }
+  | {
+      kind: "deactivate_assignment"
+      assignmentId: string
+      /**
+       * The existing franchise assignment the outlet falls back to, and the
+       * status the plan relied on (after this commit's approvals). The
+       * executor locks it and ends the outlet's price only while it still
+       * holds. Absent when the fallback is created in the same commit.
+       */
+      fallback?: { assignmentId: string; approvalStatus: ApprovalStatus }
+    }
   | {
       kind: "approve_assignment"
       assignmentId: string
@@ -242,7 +252,11 @@ export type ImportOp =
       /** Over the variance threshold: committing it needs the approve-override key. */
       needsKey: boolean
     }
-  | { kind: "enable_group_invoice" }
+  | {
+      kind: "enable_group_invoice"
+      /** The 2nd Central outlets that qualify it; the executor re-checks them under lock. */
+      outletIds: string[]
+    }
   | { kind: "create_contact"; contactId: string; name: string; email: string; phones: string[]; channels: ChannelSetting[] }
   | { kind: "add_contact_phones"; contactId: string; phones: string[] }
   | { kind: "set_contact_channels"; contactId: string; channels: ChannelSetting[] }
@@ -1394,30 +1408,90 @@ function planPricing(
 
   if (franchiseScope && first) {
     const rowNumbers = billable.map((row) => row.rowNumber)
+    const opsBefore = collector.ops.length
     planAssignment(franchiseKey, "franchise", null, first, franchiseCurrent, rowNumbers, work, options, collector)
+    const franchiseOps = collector.ops.slice(opsBefore)
+
+    // What an outlet falls back to if its own assignment ends: the franchise
+    // assignment as it stands after this commit's writes and approvals. Only
+    // one that invoices at the book's price may replace an outlet's price.
+    const replacement = work.assignmentAt(franchiseKey, "franchise", null)
+    const replacementInvoices = replacement !== null && matchesPrice(replacement, first) && !awaitsDecision(replacement, first)
+    const replacementState = !replacement
+      ? "missing"
+      : replacement.approvalStatus === "rejected"
+        ? "rejected in SIMS"
+        : "waiting for approval in SIMS"
 
     // An outlet's own assignment beats the franchise one at invoicing, so
-    // each is looked at here. The import's own is ended: the franchise price
-    // replaces it, at its price, approved. A person's own carries the same
-    // price (a different one is a conflict and rules out franchise scope);
-    // if it still awaits a decision it is kept and reported. A rejected one,
-    // the import's or a person's, is a person's decision and is kept.
+    // each is looked at here.
+    // - The import's own is ended when the franchise price can replace it;
+    //   when it cannot, one at the book's price is kept, and one at another
+    //   price is replaced at the outlet, so the outlet still invoices.
+    // - A person's own carries the same price (a different one is a conflict
+    //   and rules out franchise scope); awaiting a decision, it is kept and
+    //   reported.
+    // - A rejected one, the import's or a person's, is a person's decision:
+    //   kept and reported, at whatever price.
+    // Rows whose own assignment still prices them are not claimed by the
+    // franchise price.
+    const ownPriced = new Set<number>()
+    // Rows whose kept own price is not the book's: no agreed-price line for them.
+    const offBook = new Set<number>()
     for (const row of billable) {
       const own = work.assignmentAt(franchiseKey, "outlet", row.oid)
       if (!own) continue
-      if (own.approvalStatus === "rejected" || !isImportedAssignment(own)) {
-        if (matchesPrice(own, first)) settleMatching(franchiseKey, own, first, [row.rowNumber], work, collector)
+      const rowList = [row.rowNumber]
+      if (own.approvalStatus === "rejected") {
+        if (matchesPrice(own, first)) {
+          settleMatching(franchiseKey, own, first, rowList, work, collector)
+        } else {
+          warn(
+            collector,
+            rowList,
+            `This outlet's own price (${describeAssignment(own)}) was rejected in SIMS and still decides its invoice, so the book's ${formatMinor(first.priceMinor)} does not apply to it. Assign the plan by hand if the book is right.`
+          )
+          note(collector, rowList, "sims_kept", KEPT.rejected)
+          offBook.add(row.rowNumber)
+        }
+        ownPriced.add(row.rowNumber)
         continue
       }
-      collector.ops.push({
-        kind: "deactivate_assignment",
-        assignmentId: own.id,
-        rows: [row.rowNumber],
-        effect: "update",
-        summary: `End this outlet's earlier imported price (${describeAssignment(own)}), so the franchise price applies.`,
-      })
-      work.removeAssignment(own.id)
+      if (!isImportedAssignment(own)) {
+        if (matchesPrice(own, first)) settleMatching(franchiseKey, own, first, rowList, work, collector)
+        ownPriced.add(row.rowNumber)
+        continue
+      }
+      if (replacementInvoices) {
+        collector.ops.push({
+          kind: "deactivate_assignment",
+          assignmentId: own.id,
+          ...(replacement && !replacement.id.startsWith(NEW_ID_PREFIX)
+            ? { fallback: { assignmentId: replacement.id, approvalStatus: replacement.approvalStatus } }
+            : {}),
+          rows: rowList,
+          effect: "update",
+          summary: `End this outlet's earlier imported price (${describeAssignment(own)}), so the franchise price applies.`,
+        })
+        work.removeAssignment(own.id)
+        continue
+      }
+      ownPriced.add(row.rowNumber)
+      if (matchesPrice(own, first)) {
+        warn(
+          collector,
+          rowList,
+          `The franchise price is ${replacementState}, so this outlet's own price (${describeAssignment(own)}) was kept.`
+        )
+        note(collector, rowList, "sims_kept", KEPT.franchisePending)
+        settleMatching(franchiseKey, own, first, rowList, work, collector)
+      } else {
+        warn(collector, rowList, `The franchise price is ${replacementState}, so this outlet gets the book's price on its own.`)
+        note(collector, rowList, "sims_kept", KEPT.franchisePending)
+        planAssignment(franchiseKey, "outlet", row.oid, first, own, rowList, work, options, collector)
+      }
     }
+    unclaimRows(franchiseOps, ownPriced, offBook, collector)
     return
   }
 
@@ -1454,6 +1528,30 @@ function planPricing(
       continue
     }
     planAssignment(franchiseKey, "outlet", row.oid, price, null, rowNumbers, work, options, collector)
+  }
+}
+
+/**
+ * Take rows whose outlet keeps its own price off the franchise price's
+ * operations and approval list, and drop the agreed-price note of rows whose
+ * kept price is not the book's: the franchise change does not apply to them,
+ * so the report must not say it does.
+ */
+function unclaimRows(
+  franchiseOps: readonly PlannedOp[],
+  ownPriced: ReadonlySet<number>,
+  offBook: ReadonlySet<number>,
+  collector: Collector
+): void {
+  for (const op of franchiseOps) {
+    op.rows = op.rows.filter((row) => !ownPriced.has(row))
+  }
+  for (const approval of collector.approvals) {
+    if (approval.outletId === null) approval.rows = approval.rows.filter((row) => !ownPriced.has(row))
+  }
+  for (const row of offBook) {
+    const kept = collector.notes.get(row)
+    if (kept) collector.notes.set(row, kept.filter((entry) => entry.code !== "agreed_price"))
   }
 }
 
@@ -1524,6 +1622,7 @@ function planGrouping(franchiseKey: string, billable: readonly ResolvedRow[], wo
   }
   collector.ops.push({
     kind: "enable_group_invoice",
+    outletIds: seconds.map((row) => row.oid),
     rows: rowNumbers,
     effect: "update",
     summary: "Grouped invoicing switched on: the franchise has a 2nd Central, billed on the main licence's proforma.",
@@ -2079,7 +2178,8 @@ export function summarizeOutcomes(
     const notes: ImportNote[] = [...(rejectedNotes.get(row.rowNumber) ?? []), ...(plan?.notes.get(row.rowNumber) ?? [])]
     if (failure) notes.push({ code: "row_error", detail: null })
     else for (const op of ops) notes.push(...changeNotes(op))
-    if (expiryMismatch) notes.push({ code: "expiry_differs", detail: null })
+    // A rolled-back row is not counted as differing, so it is not listed either.
+    if (expiryMismatch && !failure) notes.push({ code: "expiry_differs", detail: null })
     if (row.unknownStatus) notes.push({ code: "unknown_status", detail: row.unknownStatus.toUpperCase() })
 
     return {
@@ -2091,7 +2191,8 @@ export function summarizeOutcomes(
       changes: failure ? [] : ops.map((op) => op.summary),
       warnings: warnings.filter(Boolean),
       errors,
-      expiryMismatch,
+      // The row flag agrees with the counter and the summary: a rolled-back row is not counted.
+      expiryMismatch: expiryMismatch && !failure,
       notes: uniqueNotes(notes),
     }
   })
@@ -2260,31 +2361,95 @@ export function groupInvoiceSnapshot(enabled: boolean | null, latestEventTo: unk
   return { enabled: on, switchedOffByStaff: switchedOff }
 }
 
-/** The catalog plans a franchise's planned writes price from: new assignments, and those being approved. */
-export function plansUsedBy(ops: readonly PlannedOp[], assignments: readonly AssignmentSnapshot[]): string[] {
-  const ids = new Set<string>()
-  for (const op of ops) {
-    if (op.kind === "create_assignment") ids.add(op.planId)
-    if (op.kind === "approve_assignment") {
-      const assignment = assignments.find((entry) => entry.id === op.assignmentId)
-      if (assignment) ids.add(assignment.planId)
-    }
-  }
-  return [...ids].sort(compareIds)
+/**
+ * A catalog plan a franchise's writes leave pricing an outlet, with the
+ * prices the plan was decided on. `mustBeActive`: a new or approved price on
+ * it is being written, so it must still be open for assignments; a plan an
+ * outlet only falls back to (an existing franchise assignment, once the
+ * outlet's own ends) may be retired but must still exist.
+ */
+export type UsedPlan = {
+  id: string
+  name: string
+  priceAnnuallyMinor: number | null
+  priceBiAnnuallyMinor: number | null
+  mustBeActive: boolean
 }
 
-export type LockedPlanPrice = { id: string; priceAnnuallyMinor: number | null; priceBiAnnuallyMinor: number | null; isLive: boolean }
+/**
+ * Every catalog plan an outlet will be priced from after the franchise's
+ * planned writes: new assignments, assignments being approved, and the
+ * assignment an outlet falls back to when its own is ended (the franchise
+ * one, new or existing). The executor locks and checks all of them.
+ */
+export function plansUsedBy(
+  ops: readonly PlannedOp[],
+  assignments: readonly AssignmentSnapshot[],
+  plans: readonly PlanSnapshot[]
+): UsedPlan[] {
+  const used = new Map<string, UsedPlan>()
+  const fromCatalog = (planId: string): void => {
+    const plan = plans.find((entry) => entry.id === planId)
+    used.set(planId, {
+      id: planId,
+      name: plan?.name ?? `plan ${planId}`,
+      priceAnnuallyMinor: plan?.priceAnnuallyMinor ?? null,
+      priceBiAnnuallyMinor: plan?.priceBiAnnuallyMinor ?? null,
+      mustBeActive: true,
+    })
+  }
+  const fromAssignment = (assignment: AssignmentSnapshot, mustBeActive: boolean): void => {
+    const known = used.get(assignment.planId)
+    if (known) {
+      known.mustBeActive = known.mustBeActive || mustBeActive
+      return
+    }
+    used.set(assignment.planId, {
+      id: assignment.planId,
+      name: assignment.planName,
+      priceAnnuallyMinor: assignment.catalogAnnuallyMinor,
+      priceBiAnnuallyMinor: assignment.catalogBiAnnuallyMinor,
+      mustBeActive,
+    })
+  }
+  for (const op of ops) {
+    if (op.kind === "create_assignment") fromCatalog(op.planId)
+  }
+  const franchiseCreated = ops.some((op) => op.kind === "create_assignment" && op.scope === "franchise")
+  for (const op of ops) {
+    if (op.kind === "approve_assignment") {
+      const assignment = assignments.find((entry) => entry.id === op.assignmentId)
+      if (assignment) fromAssignment(assignment, true)
+    }
+    if (op.kind === "deactivate_assignment" && !franchiseCreated) {
+      const ended = assignments.find((entry) => entry.id === op.assignmentId)
+      const fallback = ended ? assignments.find((entry) => entry.scope === "franchise" && entry.franchiseId === ended.franchiseId) : undefined
+      if (fallback) fromAssignment(fallback, false)
+    }
+  }
+  return [...used.values()].sort((left, right) => compareIds(left.id, right.id))
+}
+
+export type LockedPlanPrice = {
+  id: string
+  priceAnnuallyMinor: number | null
+  priceBiAnnuallyMinor: number | null
+  isActive: boolean
+  isDeleted: boolean
+}
 
 /**
  * Why a franchise's writes must not go ahead because a catalog price or the
- * variance threshold changed after the commit checked the book, or null.
- * The executor reads these under lock inside the franchise's transaction;
- * any change rolls the franchise back, so no price is set or approved on a
- * catalog or threshold nobody saw.
+ * variance threshold changed, or null. Each plan an outlet will be priced
+ * from is compared, as read under lock in the franchise's transaction, with
+ * the prices the fresh plan decided on and, where the commit's preflight
+ * saw the plan, with those too. Any change rolls the franchise back, so no
+ * price is set, approved or exposed (by ending an outlet's own) on a catalog
+ * or threshold nobody saw.
  */
 export function catalogDrift(
-  usedPlanIds: readonly string[],
-  planned: readonly PlanSnapshot[],
+  used: readonly UsedPlan[],
+  preflight: readonly PlanSnapshot[],
   locked: readonly LockedPlanPrice[],
   plannedThreshold: number,
   lockedThreshold: number
@@ -2292,17 +2457,19 @@ export function catalogDrift(
   if (lockedThreshold !== plannedThreshold) {
     return `The variance threshold changed from ${plannedThreshold}% to ${lockedThreshold}% while the import ran, so nothing of this franchise was saved. Run the dry run again, then commit.`
   }
-  for (const id of usedPlanIds) {
-    const before = planned.find((plan) => plan.id === id)
-    const now = locked.find((plan) => plan.id === id)
-    if (
-      !before ||
+  for (const plan of used) {
+    const now = locked.find((entry) => entry.id === plan.id)
+    const before = preflight.find((entry) => entry.id === plan.id)
+    const changed =
       !now ||
-      !now.isLive ||
-      now.priceAnnuallyMinor !== before.priceAnnuallyMinor ||
-      now.priceBiAnnuallyMinor !== before.priceBiAnnuallyMinor
-    ) {
-      return `The catalog price of ${before?.name ?? `plan ${id}`} changed while the import ran, so nothing of this franchise was saved. Run the dry run again, then commit.`
+      now.isDeleted ||
+      (plan.mustBeActive && (!now.isActive || !before)) ||
+      now.priceAnnuallyMinor !== plan.priceAnnuallyMinor ||
+      now.priceBiAnnuallyMinor !== plan.priceBiAnnuallyMinor ||
+      (before !== undefined &&
+        (now.priceAnnuallyMinor !== before.priceAnnuallyMinor || now.priceBiAnnuallyMinor !== before.priceBiAnnuallyMinor))
+    if (changed) {
+      return `The catalog price of ${plan.name} changed while the import ran, so nothing of this franchise was saved. Run the dry run again, then commit.`
     }
   }
   return null
@@ -2333,11 +2500,47 @@ export function applyExecutionSkips(plan: FranchisePlan, skips: readonly Executi
       plan.warnings.set(row, list)
       addNote(plan.notes, row, { code: "sims_kept", detail: KEPT.changed })
     }
-    if (skip.skipped.length < skippableParts(op)) {
+    if (skip.skipped.length >= skippableParts(op)) continue
+    if (op.kind === "update_subscription") {
+      // Only what was applied stays on the op, so the row and the summary
+      // never list a skipped change (a switch-off staff overrode) as made.
+      const changes = withoutSkipped(op.changes, skip.skipped)
+      ops.push({ ...op, changes, summary: `Outlet: ${describeOutletChanges(changes).join(", ")}. ${message}` })
+    } else {
       ops.push({ ...op, summary: `${op.summary} ${message}` })
     }
   }
   return { ...plan, ops }
+}
+
+/** The fields each skippable outlet change writes, by the name `buildOutletUpdate` gives it. */
+const SKIP_FIELDS: Record<string, ReadonlyArray<keyof SubscriptionFlagChanges>> = {
+  "switch off": ["isActive", "offReason"],
+  "billing hold": ["billingHold", "holdReason"],
+  "reseller billing": ["billedBy", "resellerName"],
+  "ship-to address": ["shipToAddress"],
+}
+
+function withoutSkipped(changes: SubscriptionFlagChanges, skipped: readonly string[]): SubscriptionFlagChanges {
+  const kept: SubscriptionFlagChanges = { ...changes }
+  for (const name of skipped) {
+    for (const field of SKIP_FIELDS[name] ?? []) delete kept[field]
+  }
+  return kept
+}
+
+/** An outlet op's changes in words, as `planSubscriptions` writes them. */
+export function describeOutletChanges(changes: SubscriptionFlagChanges): string[] {
+  const described: string[] = []
+  if (changes.billedBy === "reseller") described.push(`billed by reseller (${changes.resellerName ?? ""})`)
+  if (changes.isActive === false) {
+    described.push(changes.offReason ? `switched off for renewals (${changes.offReason})` : "switched off for renewals")
+  }
+  if (changes.billingHold === true) {
+    described.push(`on billing hold (${(changes.holdReason ?? "").slice(BOOK_HOLD_PREFIX.length)})`)
+  }
+  if (changes.shipToAddress !== undefined) described.push("ship-to address")
+  return described
 }
 
 /** How many separate changes an op makes that the executor may leave out. */

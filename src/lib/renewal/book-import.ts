@@ -717,8 +717,10 @@ function approvalRows(approvals: readonly ApprovalItem[]): number[] {
 }
 
 /**
- * Lock the catalog plans this franchise's writes price from, and the
- * variance threshold, and compare them with what the commit checked the book
+ * Lock the catalog plans an outlet will be priced from after this
+ * franchise's writes (including the franchise plan an outlet falls back to
+ * when its own price is ended), and the variance threshold, and compare them
+ * with what the fresh plan decided on and what the commit checked the book
  * against. A change rolls the franchise back, so no price is set or approved
  * on a catalog nobody saw. The locks hold until the franchise commits, so a
  * catalog or settings edit waits for it.
@@ -729,8 +731,9 @@ export async function checkCatalogUnchanged(
   fresh: BookImportState,
   prepared: Pick<Prepared, "state" | "options">
 ): Promise<void> {
-  const planIds = plansUsedBy(ops, fresh.assignments)
-  if (planIds.length === 0) return
+  const used = plansUsedBy(ops, fresh.assignments, fresh.plans)
+  if (used.length === 0) return
+  const planIds = used.map((plan) => plan.id)
   const [planRows] = await connection.query<RowDataPacket[]>(
     `SELECT id, price_annually, price_bi_annually, is_active, deleted_at FROM subscription_plans
       WHERE id IN (${placeholders(planIds)}) FOR UPDATE`,
@@ -740,14 +743,15 @@ export async function checkCatalogUnchanged(
     id: String(row.id),
     priceAnnuallyMinor: parseAmountToMinor(row.price_annually),
     priceBiAnnuallyMinor: parseAmountToMinor(row.price_bi_annually),
-    isLive: Number(row.is_active) === 1 && row.deleted_at === null,
+    isActive: Number(row.is_active) === 1,
+    isDeleted: row.deleted_at !== null,
   }))
   const [settingRows] = await connection.query<RowDataPacket[]>(
     `SELECT override_variance_threshold_pct FROM renewal_settings WHERE id = 1 FOR UPDATE`
   )
   const lockedThreshold =
     settingRows[0] === undefined ? DEFAULT_RENEWAL_SETTINGS.overrideVarianceThresholdPct : Number(settingRows[0].override_variance_threshold_pct)
-  const drift = catalogDrift(planIds, prepared.state.plans, locked, prepared.options.thresholdPercent, lockedThreshold)
+  const drift = catalogDrift(used, prepared.state.plans, locked, prepared.options.thresholdPercent, lockedThreshold)
   if (drift) {
     throw new FranchiseConflictError(drift)
   }
@@ -867,6 +871,20 @@ export async function executeOps(
         break
       }
       case "deactivate_assignment": {
+        if (op.fallback) {
+          // The franchise price the outlet falls back to must still invoice
+          // as planned; someone may have rejected or ended it meanwhile.
+          const [fallbackRows] = await connection.query<RowDataPacket[]>(
+            `SELECT approval_status FROM subscription_plan_assignments
+              WHERE id = ? AND is_active = 1 AND deleted_at IS NULL FOR UPDATE`,
+            [op.fallback.assignmentId]
+          )
+          if (fallbackRows[0]?.approval_status !== op.fallback.approvalStatus) {
+            throw new FranchiseConflictError(
+              "The franchise price changed while the import ran, so no outlet price was ended and nothing of this franchise was saved. Re-run the import."
+            )
+          }
+        }
         const ended = await deactivateAssignment(op.assignmentId, connection)
         if (!ended) {
           throw new FranchiseConflictError(
@@ -898,6 +916,21 @@ export async function executeOps(
           [franchiseKey]
         )
         if (Number(settingRows[0]?.group_invoice_enabled) === 1) break
+        // A 2nd Central staff switched off, put on hold or moved to a reseller
+        // since the plan no longer qualifies the franchise: lock and re-read them.
+        const [secondRows] = await connection.query<RowDataPacket[]>(
+          `SELECT outlet_id, is_active, billing_hold, billed_by FROM outlet_subscriptions
+            WHERE franchise_id = ? AND outlet_id IN (${placeholders(op.outletIds)}) AND deleted_at IS NULL
+            FOR UPDATE`,
+          [franchiseKey, ...op.outletIds]
+        )
+        const stillBilled = secondRows.some(
+          (row) => Number(row.is_active) === 1 && Number(row.billing_hold) === 0 && row.billed_by === "slurp"
+        )
+        if (!stillBilled) {
+          skips.push({ opIndex, rows: op.rows, skipped: ["grouped invoicing (the 2nd Central is no longer billed)"] })
+          break
+        }
         // A person who switched it off since the plan was made keeps that choice.
         const [eventRows] = await connection.query<RowDataPacket[]>(
           `SELECT payload_json FROM renewal_subscription_events

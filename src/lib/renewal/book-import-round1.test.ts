@@ -465,8 +465,11 @@ test("finding 12: switching an outlet off records the book's reason in the audit
 })
 
 test("item 12: the executor switches grouping on with an audit event, unless a person switched it off meanwhile", async () => {
-  const groupOp = op<"enable_group_invoice">({ kind: "enable_group_invoice", rows: [3], effect: "update", summary: "Grouped invoicing switched on." })
-  const fresh = fakeConnection([[/SELECT group_invoice_enabled FROM renewal_franchise_settings/, [{ group_invoice_enabled: 0 }]]])
+  const groupOp = op<"enable_group_invoice">({ kind: "enable_group_invoice", outletIds: ["502"], rows: [3], effect: "update", summary: "Grouped invoicing switched on." })
+  const fresh = fakeConnection([
+    [/SELECT group_invoice_enabled FROM renewal_franchise_settings/, [{ group_invoice_enabled: 0 }]],
+    [/FROM outlet_subscriptions\s+WHERE franchise_id = \? AND outlet_id IN/, [{ outlet_id: "502", is_active: 1, billing_hold: 0, billed_by: "slurp" }]],
+  ])
   await executeOps(fresh.connection, "9100", [groupOp], CONTEXT)
   assert.ok(fresh.calls.some((call) => /SET group_invoice_enabled = 1/.test(call.sql)))
   const event = fresh.calls.find((call) => /INSERT INTO renewal_subscription_events/.test(call.sql))
@@ -518,8 +521,11 @@ test("finding 5: a catalog price or the threshold changed under the commit rolls
   await assert.rejects(checkCatalogUnchanged(fakeConnection(plansAt("1500.00", "15.00")).connection, [create], state(), prepared), /catalog price of Essential changed/)
   await assert.rejects(checkCatalogUnchanged(fakeConnection(plansAt("1200.00", "10.00")).connection, [create], state(), prepared), /threshold changed from 15% to 10%/)
 
-  assert.deepEqual(plansUsedBy([create], []), ["11"])
-  assert.equal(catalogDrift(["99"], [ESSENTIAL], [], 15, 15), "The catalog price of plan 99 changed while the import ran, so nothing of this franchise was saved. Run the dry run again, then commit.")
+  assert.deepEqual(plansUsedBy([create], [], [ESSENTIAL]).map((plan) => plan.id), ["11"])
+  assert.equal(
+    catalogDrift([{ id: "99", name: "plan 99", priceAnnuallyMinor: 1, priceBiAnnuallyMinor: null, mustBeActive: true }], [ESSENTIAL], [], 15, 15),
+    "The catalog price of plan 99 changed while the import ran, so nothing of this franchise was saved. Run the dry run again, then commit."
+  )
 })
 
 // --- Finding 6: true history ---------------------------------------------------

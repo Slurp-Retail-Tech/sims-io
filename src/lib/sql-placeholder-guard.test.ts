@@ -732,8 +732,8 @@ const UNCHECKED_BUDGET: Record<string, number> = {
   "lib/renewal/actions-required.ts": 8,
   "lib/renewal/billing-profiles.ts": 3,
   "lib/renewal/book-import-apply.ts": 6,
-  // +3 in 4.50.1: grouped-invoicing state and the locked catalog read use `IN (${placeholders(...)})`.
-  "lib/renewal/book-import.ts": 15,
+  // +4 since 4.50.0: grouped-invoicing state, the locked catalog read and the 2nd Central recheck use `IN (${placeholders(...)})`.
+  "lib/renewal/book-import.ts": 16,
   "lib/renewal/bukku-export-data.ts": 2,
   "lib/renewal/cycle.ts": 2,
   "lib/renewal/dispatches.ts": 1,
