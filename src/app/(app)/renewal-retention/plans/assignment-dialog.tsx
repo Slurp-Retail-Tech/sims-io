@@ -230,6 +230,18 @@ export function AssignmentDialog({
     form.overridePriceAnnually.trim() !== "" ||
     form.overridePriceBiAnnually.trim() !== ""
 
+  // An agreed price is offered only on the terms it covers.
+  const agreedYearly = form.overridePriceAnnually.trim() !== ""
+  const agreedSixMonths = form.overridePriceBiAnnually.trim() !== ""
+  const agreedTermsHint =
+    agreedYearly && agreedSixMonths
+      ? "Both terms have an agreed price, so the merchant can switch between them. This is the term the proforma opens on."
+      : agreedYearly
+        ? "Only 1 year has an agreed price, so the proforma is always 1 year whatever is chosen here."
+        : agreedSixMonths
+          ? "Only 6 months has an agreed price, so the proforma is always 6 months whatever is chosen here."
+          : null
+
   const canSubmit =
     !saving &&
     Boolean(form.planId) &&
@@ -475,7 +487,7 @@ export function AssignmentDialog({
                 </SelectContent>
               </Select>
               <p className="text-muted-foreground text-xs">
-                The term the proforma opens on. The merchant can still switch.
+                {agreedTermsHint ?? "The term the proforma opens on. The merchant can still switch."}
               </p>
             </div>
 

@@ -20,6 +20,10 @@ type Template = {
   whatsappBody: string | null
   whatsappButton: string | null
   whatsappNote: string
+  /** The term-neutral `_v3` submitted to Meta, rendered with sample values; null where none exists. */
+  whatsappV3: { template: string; body: string; button: string } | null
+  /** Whether reminders send the `_v3` copy (Renewal Settings). */
+  whatsappV3InUse: boolean
   emailSubject: string
   emailBody: string
   emailNote: string
@@ -55,6 +59,12 @@ export function TemplatesView({
         description="Both channels dispatch through Respond.io. WhatsApp templates need Meta approval before release; the URL button takes a fixed base plus the renewal token as its suffix."
       />
 
+      <p className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-pretty">
+        Every message now opens with &ldquo;Dear Valued Merchant,&rdquo; and names the document as a proforma or a
+        quotation. That changed each WhatsApp body, so the templates carry new <span className="font-mono">_v2</span>{" "}
+        names: submit them to Meta through Respond.io and wait for approval before switching dispatch on.
+      </p>
+
       <PillTabs
         value={active}
         onChange={setActive}
@@ -85,6 +95,21 @@ export function TemplatesView({
                   Sent with message.type whatsapp_template against phone:{"{e164}"}, on channel{" "}
                   {whatsappChannelId ?? "(not configured)"}.
                 </p>
+                {template.whatsappV3 ? (
+                  <div className="mt-4 border-t pt-3 text-xs">
+                    <p className="font-medium">
+                      Term-neutral version · {template.whatsappV3.template}
+                      {template.whatsappV3InUse ? " (in use)" : " (waiting for Meta approval)"}
+                    </p>
+                    <p className="text-muted-foreground mt-1 whitespace-pre-line">{template.whatsappV3.body}</p>
+                    <p className="text-muted-foreground mt-1">Button: {template.whatsappV3.button}</p>
+                    <p className="text-muted-foreground mt-2 text-pretty">
+                      {template.whatsappV3InUse
+                        ? "Every reminder of this type is sent with this version."
+                        : "The version above offers a term choice, so while it is in use an invoice whose agreed price covers one term only gets this reminder by email only. Switch to this version in Renewal Settings once Meta approves it."}
+                    </p>
+                  </div>
+                ) : null}
               </>
             ) : (
               <p className="text-muted-foreground text-sm text-pretty">

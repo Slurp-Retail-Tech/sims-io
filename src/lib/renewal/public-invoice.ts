@@ -16,11 +16,16 @@ import type { ResultSetHeader, RowDataPacket } from "mysql2/promise"
 import { createHash } from "node:crypto"
 
 import { createLogger } from "../logger.ts"
+import { salesAgentForFranchise } from "./billing-profiles.ts"
+import { detailsOf } from "./bill-to.ts"
+import type { BillToDetails, IssuedAs } from "./document-content.ts"
+import { buildDocumentMetaSnapshot } from "./document-meta.ts"
 import { addDays } from "./invoice-build.ts"
 import type { InvoiceTotals } from "./invoice-build.ts"
 import { ensureInvoicePdf, sellerBlockFor } from "./invoice-pdf.ts"
 import {
   findTaxInvoiceForProforma,
+  franchiseNameFor,
   getInvoiceById,
   getInvoiceByToken,
   loadInvoiceItems,
@@ -28,15 +33,17 @@ import {
   recordEvent,
 } from "./invoices.ts"
 import type { ExtensionStatus, InvoiceItemRecord, InvoiceRecord, InvoiceStatus } from "./invoices.ts"
-import { getPlan, listAssignments } from "./plans.ts"
+import { loadLineContexts } from "./line-contexts.ts"
 import type { BillingTerm } from "./plan-resolution.ts"
 import { loadRenewalSettings } from "./settings.ts"
 import type { RenewalSettings } from "./settings.ts"
 import {
   availableTermsForInvoice,
+  decideTermChange,
   repriceInvoiceForTerm,
+  termOptionsForInvoice,
 } from "./term-change.ts"
-import type { LineContext } from "./term-change.ts"
+import type { LineContext, TermChangeDecision, TermOption } from "./term-change.ts"
 import { todayInAppZone } from "./app-date.ts"
 import { isRenewalTokenShape, payabilityOf } from "./public-invoice-rules.ts"
 import type { Payability } from "./public-invoice-rules.ts"
@@ -59,6 +66,8 @@ export type PublicLine = {
   catalogMinor: number | null
   adjustmentMinor: number
   amountMinor: number
+  /** The outlet address snapshotted on the line; null omits it under Ship To. */
+  shipToAddress: string | null
 }
 
 export type PublicPaymentState = {
@@ -96,10 +105,23 @@ export type PublicInvoiceView = {
   paymentReference: string | null
   /** How long the receipt page waits on a confirmation, from Renewal Settings. */
   receiptPollCeilingSeconds: number
+  /** What the document is called and numbered as. */
+  issuedAs: IssuedAs
+  poNumber: string | null
   companyName: string | null
+  /** The franchise's brand name for the heading; null falls back to the company. */
+  franchiseName: string | null
+  /** Bill To details from the billing profile; see `bill-to.ts`. */
+  billTo: BillToDetails | null
   franchiseId: string
   issueDate: string | null
   dueDate: string | null
+  /** The payment term printed in the meta block; null prints no row. */
+  paymentTerm: string | null
+  /** The sales agent printed in the meta block; null prints no row. */
+  salesAgent: string | null
+  /** Bank transfer details shown under the pay button; null hides them. */
+  bankTransferRemarks: string | null
   graceEndsOn: string | null
   currencyCode: string
   term: BillingTerm
@@ -121,6 +143,10 @@ export type LoadedPublicInvoice = {
   items: InvoiceItemRecord[]
   lineContexts: LineContext[]
   settings: RenewalSettings
+  /** The franchise's brand name for the heading; null falls back to the company. */
+  franchiseName: string | null
+  /** The sales agent on this franchise's documents: its own, else the default. */
+  salesAgent: string | null
   /** Issued on payment; null until then. */
   taxInvoice: InvoiceRecord | null
 }
@@ -162,46 +188,16 @@ async function loadInvoiceContext(
       ? findTaxInvoiceForProforma(invoice.id, db)
       : Promise.resolve(null),
   ])
-  const lineContexts = await loadLineContexts(invoice, items, db)
-  return { invoice, items, lineContexts, settings, taxInvoice }
-}
-
-/**
- * Attach the plan and assignment each line was priced from.
- *
- * Superseded assignments are included on purpose: the line points at the
- * assignment that priced it, and that row may since have been replaced.
- */
-async function loadLineContexts(
-  invoice: InvoiceRecord,
-  items: readonly InvoiceItemRecord[],
-  db: Queryable
-): Promise<LineContext[]> {
-  const planIds = [...new Set(items.map((item) => item.planId).filter(Boolean))] as string[]
-  const plans = new Map(
-    (await Promise.all(planIds.map((id) => getPlan(id, db)))).flatMap((plan) =>
-      plan ? [[plan.id, plan] as const] : []
-    )
-  )
-  const assignments = new Map(
-    (
-      await listAssignments(
-        { franchiseId: invoice.franchiseId, includeSuperseded: true },
-        db
-      )
-    ).map((assignment) => [assignment.id, assignment] as const)
-  )
-
-  return items.map((item) => ({
-    itemId: item.id,
-    outletId: item.outletId,
-    plan: item.planId ? plans.get(item.planId) ?? null : null,
-    assignment: item.assignmentId ? assignments.get(item.assignmentId) ?? null : null,
-    cycleOverrideMinor: item.cycleOverrideMinor,
-    previousValidUntilDate: item.previousValidUntil
-      ? item.previousValidUntil.slice(0, 10)
-      : null,
-  }))
+  const [lineContexts, franchiseName, salesAgent] = await Promise.all([
+    loadLineContexts(invoice, items, db),
+    // A snapshot is all the page prints, so the live reads are only for rows
+    // issued before the snapshot existed.
+    invoice.documentMeta ? Promise.resolve(null) : franchiseNameFor(invoice.franchiseId, db),
+    invoice.documentMeta
+      ? Promise.resolve(null)
+      : salesAgentForFranchise(invoice.franchiseId, settings.defaultSalesAgent, db),
+  ])
+  return { invoice, items, lineContexts, settings, franchiseName, salesAgent, taxInvoice }
 }
 
 export function buildPublicView(
@@ -244,6 +240,17 @@ export function buildPublicView(
     }
   }
 
+  // The heading and meta facts as issued. Rows from before the snapshot fall
+  // back to the live values, exactly as they rendered then.
+  const facts =
+    invoice.documentMeta ??
+    buildDocumentMetaSnapshot({
+      franchiseName: loaded.franchiseName,
+      paymentTerm: settings.paymentTerm,
+      salesAgent: loaded.salesAgent,
+      bankTransferRemarks: settings.bankTransferRemarks,
+    })
+
   return {
     invoiceNumber: invoice.invoiceNumber,
     status: invoice.status,
@@ -261,10 +268,17 @@ export function buildPublicView(
     paidVia: invoice.paidVia,
     paymentReference: invoice.status === "paid" ? invoice.capTransactionNumber ?? invoice.paidReference : null,
     receiptPollCeilingSeconds: settings.receiptPollCeilingSeconds,
+    issuedAs: invoice.issuedAs,
+    poNumber: invoice.poNumber,
     companyName: invoice.companyName,
+    franchiseName: facts.franchiseName,
+    billTo: detailsOf(invoice.billTo),
     franchiseId: invoice.franchiseId,
     issueDate: invoice.issueDate,
     dueDate: invoice.dueDate,
+    paymentTerm: facts.paymentTerm,
+    salesAgent: facts.salesAgent,
+    bankTransferRemarks: facts.bankTransferRemarks,
     graceEndsOn: invoice.dueDate
       ? addDays(invoice.dueDate, Math.max(0, settings.graceWindowDays))
       : null,
@@ -284,6 +298,7 @@ export function buildPublicView(
       catalogMinor: item.catalogAmountMinor,
       adjustmentMinor: item.adjustmentAmountMinor,
       amountMinor: item.effectiveAmountMinor,
+      shipToAddress: item.shipToAddress,
     })),
     totals: {
       subtotalMinor: invoice.subtotalMinor,
@@ -298,59 +313,74 @@ export function buildPublicView(
   }
 }
 
-export type TermChangeOutcome =
-  | { ok: true }
-  | {
-      ok: false
-      reason:
-        | "not_payable"
-        | "term_unavailable"
-        | "requires_approval"
-        | "no_plan"
-        | "payment_in_progress"
-        | "unchanged"
-      outletId?: string | null
-    }
-
 /**
- * Switch the invoice to `term`, repricing every line.
+ * Decide a switch of the invoice to `term`, without writing anything.
  *
- * Refused while a payment session is open: the gateway holds the old amount
- * and a session for a different amount would have to replace it first. The
- * caller supersedes the session and calls again, or asks the merchant to
- * finish paying.
+ * See `decideTermChange`: every refusal is found before any side effect, so
+ * the caller supersedes a live payment session only when the change will be
+ * written. `changeInvoiceTerm` in `term-change-actions.ts` runs the steps.
  */
-export async function applyTermChange(
+export function decideInvoiceTermChange(
   loaded: LoadedPublicInvoice,
   term: BillingTerm,
-  options: { hasOpenSession: boolean; actor: "merchant" | "staff"; actorUserId?: string | null },
+  hasLiveSession: boolean,
   today: string = todayInAppZone()
-): Promise<TermChangeOutcome> {
+): TermChangeDecision {
   const { invoice, items, lineContexts, settings } = loaded
-  const currentTerm: BillingTerm = invoice.billingPlanSelected ?? items[0]?.billingPlan ?? "annually"
-
-  if (payabilityOf(invoice, settings.graceWindowDays, today) !== "payable") {
-    return { ok: false, reason: "not_payable" }
-  }
-  if (options.hasOpenSession) {
-    return { ok: false, reason: "payment_in_progress" }
-  }
-  if (term === currentTerm) {
-    return { ok: false, reason: "unchanged" }
-  }
-  if (!availableTermsForInvoice(lineContexts, currentTerm).includes(term)) {
-    return { ok: false, reason: "term_unavailable" }
-  }
-
-  const repriced = repriceInvoiceForTerm({
+  return decideTermChange({
+    invoice,
+    currentTerm: invoice.billingPlanSelected ?? items[0]?.billingPlan ?? "annually",
     lines: lineContexts,
     term,
+    hasLiveSession,
+    graceWindowDays: settings.graceWindowDays,
     taxRatePercent: settings.taxRatePercent,
     thresholdPercent: settings.overrideVarianceThresholdPct,
+    today,
   })
-  if (!repriced.ok) {
-    return { ok: false, reason: repriced.reason, outletId: repriced.outletId }
+}
+
+/**
+ * The terms the staff "Override term" dialog may offer for an invoice, by the
+ * same decision a switch makes. Null for a document that has no term to
+ * switch (a tax invoice).
+ */
+export async function termOptionsForInvoiceId(
+  invoiceId: string,
+  db: Queryable = getPool(),
+  today: string = todayInAppZone()
+): Promise<TermOption[] | null> {
+  const loaded = await loadInvoiceContextById(invoiceId, db)
+  if (!loaded || loaded.invoice.documentType !== "proforma") {
+    return null
   }
+  const { invoice, items, lineContexts, settings } = loaded
+  return termOptionsForInvoice({
+    invoice,
+    currentTerm: invoice.billingPlanSelected ?? items[0]?.billingPlan ?? "annually",
+    currentTotalMinor: invoice.totalMinor,
+    lines: lineContexts,
+    graceWindowDays: settings.graceWindowDays,
+    taxRatePercent: settings.taxRatePercent,
+    thresholdPercent: settings.overrideVarianceThresholdPct,
+    today,
+  })
+}
+
+/**
+ * Write a decided term change: reprice every line and the invoice totals,
+ * record it in the timeline, and re-render the stored document.
+ *
+ * The caller has already superseded any live session; this only writes the
+ * lines and the invoice.
+ */
+export async function commitTermChange(
+  loaded: LoadedPublicInvoice,
+  decision: Extract<TermChangeDecision, { kind: "apply" }>,
+  options: { actor: "merchant" | "staff"; actorUserId?: string | null }
+): Promise<void> {
+  const { invoice } = loaded
+  const { repriced } = decision
 
   await withTransaction(async (connection) => {
     for (const line of repriced.lines) {
@@ -394,7 +424,7 @@ export async function applyTermChange(
     )
 
     await recordEvent(connection, invoice.id, "term_changed", options.actorUserId ?? null, {
-      from: currentTerm,
+      from: decision.fromTerm,
       to: repriced.term,
       totalMinor: repriced.totals.totalMinor,
       by: options.actor,
@@ -408,8 +438,6 @@ export async function applyTermChange(
   } catch (error) {
     log.error("PDF re-render after term change failed", error, { invoiceId: invoice.id })
   }
-
-  return { ok: true }
 }
 
 export type LinkEventType =

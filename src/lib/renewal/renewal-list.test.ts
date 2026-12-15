@@ -84,9 +84,14 @@ test("reseller-billed and billing hold are recognised before anything else", () 
   assert.equal(deriveOutletState(facts({ billingHold: true, invoiceStatus: "paid" }), today), "on_hold")
 })
 
-test("a voided or draft invoice does not make an outlet look invoiced", () => {
+test("a voided or superseded invoice does not make an outlet look invoiced", () => {
   assert.equal(deriveOutletState(facts({ invoiceStatus: "cancelled" }), today), "not_due")
-  assert.equal(deriveOutletState(facts({ invoiceStatus: "draft" }), today), "not_due")
+  assert.equal(deriveOutletState(facts({ invoiceStatus: "superseded" }), today), "not_due")
+})
+
+test("a created draft proforma reads as raised, as the Overview counts it, not Not due", () => {
+  assert.equal(deriveOutletState(facts({ invoiceStatus: "draft" }), today), "invoiced")
+  assert.equal(deriveOutletState(facts({ invoiceStatus: "draft", reminderSent: true }), today), "reminder_sent")
 })
 
 test("a franchise carries its most urgent outlet", () => {
@@ -147,4 +152,14 @@ test("state, month and opened filters narrow the list", () => {
 
 test("expiry months are distinct and ascending", () => {
   assert.deepEqual(expiryMonths(["2026-10-02", "2026-09-30", null, "2026-10-15"]), ["2026-09", "2026-10"])
+})
+
+test("a recorded non-renewal reason makes the outlet non-renewed before it expires", () => {
+  assert.equal(deriveOutletState(facts({ invoiceStatus: "sent", nonRenewalRecorded: true }), today), "non_renewed")
+  // ...and outranks a blocking gap nobody needs to fix any more.
+  assert.equal(deriveOutletState(facts({ hasBlockingAction: true, nonRenewalRecorded: true }), today), "non_renewed")
+})
+
+test("a payment outranks a recorded non-renewal: the merchant changed their mind", () => {
+  assert.equal(deriveOutletState(facts({ invoiceStatus: "paid", nonRenewalRecorded: true }), today), "renewed")
 })

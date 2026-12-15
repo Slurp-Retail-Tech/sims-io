@@ -23,6 +23,8 @@ type Preview = {
   alreadyExported: number
   totalPaidInPeriod: number
   awaitingTaxInvoice: number
+  /** Invoices whose franchise has no Bukku contact code; Bukku matches them by Legal Name only. */
+  missingContactCode?: Array<{ invoiceNumber: string; franchiseId: string; name: string }>
 }
 
 type Batch = {
@@ -162,6 +164,24 @@ export function ExportsView({ canManage }: { canManage: boolean }) {
                   books the tax invoice number, so {preview.awaitingTaxInvoice === 1 ? "it joins" : "they join"} a later
                   export.
                 </p>
+              ) : null}
+              {preview && (preview.missingContactCode?.length ?? 0) > 0 ? (
+                <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">
+                  <p className="font-medium">
+                    {plural(preview.missingContactCode?.length ?? 0, "invoice")} without a Bukku contact code
+                  </p>
+                  <p className="mt-1">
+                    Their Contact Code is left blank, so Bukku matches the customer by Legal Name only. Add the code to
+                    the franchise&apos;s billing profile before exporting if the name might not match.
+                  </p>
+                  <ul className="mt-2 max-h-40 list-disc space-y-0.5 overflow-y-auto pl-4">
+                    {preview.missingContactCode?.map((entry) => (
+                      <li key={entry.invoiceNumber}>
+                        <span className="font-mono">{entry.invoiceNumber}</span> · {entry.name} (FID {entry.franchiseId})
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               ) : null}
               {error ? <p className="text-destructive text-sm">{error}</p> : null}
               {canManage ? (

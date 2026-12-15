@@ -36,6 +36,8 @@ import {
   retireEntriesPastRenewalWindow,
 } from "./actions-required.ts"
 import type { ActionReason } from "./actions-required.ts"
+import { splitForCycle } from "./cycle-scope.ts"
+import { cycleScopeFrom, loadScopeFranchiseKeys, sweepMissingValidUntil } from "./cycle-scope-store.ts"
 import {
   buildInvoiceDraft,
   groupDueSubscriptions,
@@ -55,6 +57,7 @@ import { reminderTypeForNight } from "./dispatch-plan.ts"
 import { sweepLapsedProformas } from "./lapse.ts"
 import { loadAssignmentsForFranchise } from "./plans.ts"
 import {
+  chooseInvoiceTerm,
   resolvePlanForOutlet,
   resolvePriceForLine,
 } from "./plan-resolution.ts"
@@ -93,6 +96,12 @@ export type CycleOutcome = {
   invoicesLapsed: number
   /** New reminder rows queued for the dispatch job. */
   remindersQueued: number
+  /** Loaded but left alone: out of the pilot scope, on hold, or reseller-billed. */
+  subscriptionsSkipped: number
+  /** Active, in-scope outlets with no expiry date (`missing_valid_until`). */
+  subscriptionsMissingExpiry: number
+  /** Outlets invoiced on another term than the default because their agreed price covers only that term. */
+  termsOverruledByAgreedPrice: number
   mode: CycleMode
 }
 
@@ -145,6 +154,9 @@ export async function runRenewalCycle(
     staleProformas: 0,
     invoicesLapsed: 0,
     remindersQueued: 0,
+    subscriptionsSkipped: 0,
+    subscriptionsMissingExpiry: 0,
+    termsOverruledByAgreedPrice: 0,
     mode,
   }
 
@@ -152,15 +164,25 @@ export async function runRenewalCycle(
   // today, out to the further of the readiness window and the furthest
   // offset, then split in memory.
   const graceDays = settings.graceWindowDays
-  const loaded = await loadSubscriptionsExpiringBetween(
-    addDays(today, -Math.max(0, graceDays)),
-    addDays(today, cycleHorizonDays(offsets, windowDays)),
-    db
+  // The pilot scope, reseller billing and billing holds take an outlet out of
+  // every pass below before any check runs, so it raises no entry and no
+  // invoice. Invoices already raised are untouched (see cycle-scope.ts).
+  const scope = cycleScopeFrom(settings)
+  const scopeKeys = await loadScopeFranchiseKeys(scope, db)
+  const { eligible: loaded, skipped } = splitForCycle(
+    await loadSubscriptionsExpiringBetween(
+      addDays(today, -Math.max(0, graceDays)),
+      addDays(today, cycleHorizonDays(offsets, windowDays)),
+      db
+    ),
+    scope,
+    scopeKeys
   )
   const invoiceWindow = invoiceWindowDays(offsets)
   const { due, upcoming, inGrace } = partitionForCycle(loaded, invoiceWindow, today, windowDays, graceDays)
   outcome.subscriptionsDue = due.length
   outcome.subscriptionsUpcoming = upcoming.length
+  outcome.subscriptionsSkipped = skipped.length
 
   // Past expiry and grace, an outlet is out of the cycle for good: its plan
   // and PIC entries can never clear, so they are retired instead.
@@ -181,7 +203,14 @@ export async function runRenewalCycle(
   }
   outcome.staleProformas = await sweepStaleProformas(outcome, db)
 
-  if (due.length === 0 && upcoming.length === 0 && inGrace.length === 0) {
+  // Outlets with no expiry date never enter the date range above. Before the
+  // blocked-outlet read below, so a date that arrived tonight unblocks today.
+  const missingExpiry = await sweepMissingValidUntil(scope, scopeKeys, db)
+  outcome.subscriptionsMissingExpiry = missingExpiry.raised
+  outcome.actionsRaised += missingExpiry.raised
+  outcome.actionsResolved += missingExpiry.resolved
+
+  if (due.length === 0 && upcoming.length === 0 && inGrace.length === 0 && skipped.length === 0) {
     return outcome
   }
 
@@ -221,6 +250,23 @@ export async function runRenewalCycle(
   ])
   outcome.franchisesExamined = franchiseIds.size
 
+  // A skipped outlet is examined and found to need nothing, so an entry it
+  // had from before (the scope narrowed, a hold was set) resolves tonight.
+  for (const { subscription } of skipped) {
+    examinedScopes.add(scopeKey(subscription.franchiseId, subscription.outletId))
+  }
+  // Held and reseller-billed outlets still join their franchise's grouped
+  // invoice as recorded exclusions, as they always have.
+  const billedElsewhereDue = groupByFranchise(
+    partitionForCycle(
+      skipped.filter((entry) => entry.reason !== "out_of_scope").map((entry) => entry.subscription),
+      invoiceWindow,
+      today,
+      windowDays,
+      graceDays
+    ).due
+  )
+
   const groupingEnabled = await loadGroupingFlags([...dueByFranchise.keys()], db)
   const blockedOutletKeys = await loadBlockedOutletKeys(db)
 
@@ -248,6 +294,7 @@ export async function runRenewalCycle(
         franchiseId,
         franchise: await contextFor(franchiseId),
         subscriptions,
+        excludedSiblings: billedElsewhereDue.get(franchiseId) ?? [],
         groupingEnabled,
         blockedOutletKeys,
         daysToExpiryFor,
@@ -413,6 +460,8 @@ async function processFranchise(context: {
   franchiseId: string
   franchise: FranchiseContext
   subscriptions: DueSubscription[]
+  /** Held or reseller-billed outlets due alongside, recorded as exclusions only. */
+  excludedSiblings: DueSubscription[]
   groupingEnabled: Set<string>
   blockedOutletKeys: Set<string>
   daysToExpiryFor: (validUntilDate: string) => number
@@ -428,6 +477,7 @@ async function processFranchise(context: {
     franchiseId,
     franchise,
     subscriptions,
+    excludedSiblings,
     groupingEnabled,
     blockedOutletKeys,
     daysToExpiryFor,
@@ -473,6 +523,14 @@ async function processFranchise(context: {
       plans,
       settings,
       block,
+      onTermOverruled: (note) => {
+        outcome.termsOverruledByAgreedPrice += 1
+        log.info("Invoice term overruled by the agreed price", {
+          franchiseId,
+          outletId: subscription.outletId,
+          reason: note,
+        })
+      },
     })
 
     await checkOutletAddressable({
@@ -507,7 +565,7 @@ async function processFranchise(context: {
   }
 
   const groups = groupDueSubscriptions(
-    subscriptions,
+    [...subscriptions, ...excludedSiblings],
     groupingEnabled.has(franchiseId) ? new Set([franchiseId]) : new Set(),
     locallyBlocked
   )
@@ -811,6 +869,8 @@ async function resolveOutletPrice(context: {
   plans: Map<string, PlanRecord>
   settings: Awaited<ReturnType<typeof loadRenewalSettings>>
   block: (reason: ActionReason, detail: string) => Promise<void>
+  /** Told when the invoice term overrules the assignment's default; see `chooseInvoiceTerm`. */
+  onTermOverruled?: (note: string) => void
 }): Promise<PricedOutlet | null> {
   const { subscription, assignments, plans, settings, block } = context
 
@@ -848,7 +908,11 @@ async function resolveOutletPrice(context: {
     return null
   }
 
-  const term = assignment.defaultBillingPlan ?? settings.defaultBillingPlan
+  // An agreed price is offered only on the terms it covers, whatever the default says.
+  const { term, note } = chooseInvoiceTerm(assignment, settings.defaultBillingPlan)
+  if (note && context.onTermOverruled) {
+    context.onTermOverruled(note)
+  }
   const price = resolvePriceForLine({
     plan,
     assignment,
@@ -863,7 +927,7 @@ async function resolveOutletPrice(context: {
     )
     return null
   }
-  if (price.requiresApproval) {
+  if (price.awaitingApproval) {
     await block(
       "override_pending_approval",
       "The resolved price varies from the catalog beyond the threshold and needs approval."

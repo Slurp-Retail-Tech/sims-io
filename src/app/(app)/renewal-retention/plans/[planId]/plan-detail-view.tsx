@@ -16,11 +16,12 @@ import {
 } from "@/components/ui/card"
 import { cn } from "@/lib/utils"
 
+import { Hint } from "../../ui"
 import { AssignmentDialog, type AssignmentSaved } from "../assignment-dialog"
 import { formatMinor } from "../format"
 import { PlanDialog } from "../plan-dialog"
 import { describeOverride, scopeLabel } from "../plan-catalog-view"
-import { LICENSE_PLAN_LABELS, TERM_LABELS } from "../types"
+import { TERM_LABELS } from "../types"
 import type { Assignment, Plan } from "../types"
 
 type PlanDetailViewProps = {
@@ -184,7 +185,7 @@ export function PlanDetailView({ planId, canManage }: PlanDetailViewProps) {
         </div>
         <p className="text-muted-foreground mt-1.5 text-sm">
           {plan.description ? `${plan.description} · ` : ""}
-          {LICENSE_PLAN_LABELS[plan.licensePlan] ?? plan.licensePlan} tier · Updated{" "}
+          Licence {plan.licensePlan.toUpperCase()} · Updated{" "}
           {formatUpdatedDate(plan.updatedAt)}
         </p>
       </div>
@@ -241,16 +242,17 @@ export function PlanDetailView({ planId, canManage }: PlanDetailViewProps) {
           </CardDescription>
           {canManage ? (
             <CardAction>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={!plan.isActive}
-                title={plan.isActive ? undefined : "Retired plans cannot take new assignments"}
-                onClick={() => setAssignOpen(true)}
-              >
-                <Plus className="size-4" />
-                New assignment
-              </Button>
+              <Hint content={plan.isActive ? null : "Retired plans cannot take new assignments"}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!plan.isActive}
+                  onClick={() => setAssignOpen(true)}
+                >
+                  <Plus className="size-4" />
+                  New assignment
+                </Button>
+              </Hint>
             </CardAction>
           ) : null}
         </CardHeader>

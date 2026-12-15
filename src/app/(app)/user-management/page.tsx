@@ -79,7 +79,10 @@ const pageAccessGroups: PageAccessGroup[] = [
       { label: "Renewal List", value: "/renewal-retention/renewal-due" },
       { label: "Analytics", value: "/renewal-retention/analytics" },
       { label: "Plan Catalog", value: "/renewal-retention/plans" },
-      { label: "Plan Catalog — manage", value: "/renewal-retention/plans/manage" },
+      {
+        label: "Plan Catalog — manage (also opens Renewal Import)",
+        value: "/renewal-retention/plans/manage",
+      },
       {
         label: "Plan Catalog — approve price overrides",
         value: "/renewal-retention/plans/approve-override",
@@ -96,6 +99,11 @@ const pageAccessGroups: PageAccessGroup[] = [
         value: "/renewal-retention/actions-required/manage",
       },
       { label: "Message Templates", value: "/renewal-retention/templates" },
+      { label: "Billing Profiles", value: "/renewal-retention/billing-profiles" },
+      {
+        label: "Billing Profiles — import and edit",
+        value: "/renewal-retention/billing-profiles/manage",
+      },
       { label: "Bukku Export", value: "/renewal-retention/exports" },
       { label: "Bukku Export — generate", value: "/renewal-retention/exports/manage" },
       { label: "Settings", value: "/renewal-retention/settings" },

@@ -12,6 +12,7 @@
  */
 
 import { daysBetween } from "./invoice-build.ts"
+import { isRaisedInvoice } from "./metrics.ts"
 
 export type RenewalState =
   | "not_due"
@@ -59,6 +60,12 @@ export type OutletFacts = {
   reminderSent: boolean
   /** Payment confirmed (invoice paid) and the extension landed. */
   extended: boolean
+  /**
+   * Staff recorded why the merchant is not renewing this cycle. It makes the
+   * outlet non-renewed before its expiry passes, so a known closure is not
+   * shown as merely awaiting payment or blocked on a missing plan.
+   */
+  nonRenewalRecorded?: boolean
 }
 
 export function deriveOutletState(facts: OutletFacts, today: string): RenewalState {
@@ -70,6 +77,10 @@ export function deriveOutletState(facts: OutletFacts, today: string): RenewalSta
   }
   if (facts.invoiceStatus === "paid" && facts.extended) {
     return "renewed"
+  }
+  // A payment outranks a recorded reason: the merchant changed their mind.
+  if (facts.nonRenewalRecorded && facts.invoiceStatus !== "paid") {
+    return "non_renewed"
   }
   if (facts.hasBlockingAction) {
     return "action_required"
@@ -84,7 +95,10 @@ export function deriveOutletState(facts: OutletFacts, today: string): RenewalSta
   if (facts.invoiceStatus === "payment_pending") {
     return "awaiting_payment"
   }
-  if (facts.invoiceStatus && !["cancelled", "superseded", "lapsed", "draft"].includes(facts.invoiceStatus)) {
+  // Raised the way the Overview and Analytics count it (`isRaisedInvoice`): a
+  // created draft proforma is raised, so the outlet does not read "Not due".
+  // A lapsed one is past its grace window and is left to the expiry above.
+  if (facts.invoiceStatus && isRaisedInvoice(facts.invoiceStatus) && facts.invoiceStatus !== "lapsed") {
     return facts.reminderSent ? "reminder_sent" : "invoiced"
   }
   return "not_due"

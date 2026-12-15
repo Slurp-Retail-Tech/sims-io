@@ -4,6 +4,8 @@
  * Written as an instruction rather than a diagnosis: the queue exists to be
  * worked, and "no plan assigned" is a label whereas "assign a plan" is a task.
  */
+import { PAYMENT_AMOUNT_MISMATCH_FIX } from "@/lib/renewal/offline-payment-rules"
+
 export const REASON_LABELS: Record<string, string> = {
   no_plan_assigned: "No plan assigned",
   plan_missing_term_price: "Plan has no price for this term",
@@ -23,6 +25,7 @@ export const REASON_LABELS: Record<string, string> = {
   overpayment: "Paid more than once",
   payment_refunded: "Payment was refunded",
   stale_proforma: "Invoice bills an expiry date that moved",
+  non_renewal_reason_missing: "Record why the merchant did not renew",
 }
 
 export const REASON_FIXES: Record<string, string> = {
@@ -42,7 +45,7 @@ export const REASON_FIXES: Record<string, string> = {
     "Add the missing detail, or switch that channel off for this contact.",
   missing_valid_until: "This outlet has no expiry date to renew from.",
   dispatch_failed: "Check the contact's details and resend.",
-  payment_amount_mismatch: "Review the payment against the invoice before acting.",
+  payment_amount_mismatch: PAYMENT_AMOUNT_MISMATCH_FIX,
   extension_failed:
     "The payment stands. Retry the extension once the cause is understood.",
   pos_push_failed:
@@ -53,6 +56,8 @@ export const REASON_FIXES: Record<string, string> = {
   overpayment: "Review both payments before refunding either.",
   payment_refunded:
     "The gateway reports money going back. Check the licence dates against what was actually paid.",
+  non_renewal_reason_missing:
+    "The proforma lapsed unpaid. Pick the reason the merchant gave, so the non-renewal is counted on Analytics.",
   stale_proforma:
     "The outlet's expiry date changed after this proforma was raised, so it quotes a period that no longer applies. A proforma for the new date is raised separately. Void this one unless the merchant is paying it.",
 }

@@ -37,7 +37,8 @@ test("variables read the way the documents do", () => {
 test("WhatsApp parameters follow the order of the placeholders in the copy", () => {
   const template = getTemplate("reminder_first")
   const parameters = whatsappBodyParameters(template.whatsappBody ?? "", variables)
-  assert.deepEqual(parameters, ["Nurul", "Teh Tarik House", "2 outlets", "8 Oct 2026", "15", "PI-2026/09-014"])
+  // The greeting is fixed text in the template, so the first parameter is the company.
+  assert.deepEqual(parameters, ["Teh Tarik House", "2 outlets", "8 Oct 2026", "15", "proforma", "PI-2026/09-014"])
 })
 
 test("an email reminder links to the renewal page", () => {
@@ -82,4 +83,21 @@ test("WhatsApp without a channel id is refused rather than sent blind", () => {
     renewalToken: "TOKEN",
   })
   assert.deepEqual(result, { ok: false, reason: "No WhatsApp channel is configured." })
+})
+
+test("the other term is named only when the invoice can take it", () => {
+  assert.equal(variables.term, "1 year")
+  assert.equal(variables.totalCurrent, "RM2,400.00")
+  assert.equal(variables.otherTerm, "6 months")
+  assert.equal(variables.totalOther, "RM1,400.00")
+
+  // An agreed price for 6 months only: the page quotes six months alone.
+  const sixMonthOnly = buildTemplateVariables(
+    { ...facts, term: "bi_annually", termQuotes: [{ term: "bi_annually", totalMinor: 60000 }], totalMinor: 60000 },
+    { recipientName: "Nurul", today: "2026-09-23", graceDays: 30 }
+  )
+  assert.equal(sixMonthOnly.term, "6 months")
+  assert.equal(sixMonthOnly.totalCurrent, "RM600.00")
+  assert.equal(sixMonthOnly.otherTerm, null)
+  assert.equal(sixMonthOnly.totalOther, null)
 })

@@ -13,6 +13,7 @@
 import { daysBetween } from "./invoice-build.ts"
 import { formatMinorForDisplay } from "./money.ts"
 import { renderTemplate } from "./message-templates.ts"
+import { TERM_LABEL } from "./term-wording.ts"
 import type { MessageTemplate, TemplateVariables } from "./message-templates.ts"
 import { buildEmailMessage, buildWhatsappTemplateMessage } from "./respondio-payload.ts"
 import type { SendPayload } from "./respondio-payload.ts"
@@ -22,6 +23,8 @@ import type { DispatchType } from "./dispatch-plan.ts"
 /** The facts about an invoice a message needs; a subset of the public view. */
 export type MessageFacts = {
   invoiceNumber: string
+  /** Proforma or quotation, so the copy names what the merchant was sent. */
+  issuedAs?: "proforma" | "quotation"
   companyName: string | null
   franchiseId: string
   outletCount: number
@@ -54,6 +57,9 @@ export function buildTemplateVariables(
     facts.termQuotes.find((entry) => entry.term === term)?.totalMinor ?? null
   const annual = quote("annually")
   const biAnnual = quote("bi_annually")
+  // Only a term the invoice can take is quoted (`buildPublicView`), so the
+  // other term is named only when it is on offer.
+  const other = facts.termQuotes.find((entry) => entry.term !== facts.term) ?? null
   // The latest new expiry across the lines: on a grouped invoice every outlet
   // moves by the same term, so this is the date the merchant will recognise.
   const newExpiry =
@@ -65,6 +71,7 @@ export function buildTemplateVariables(
 
   return {
     picName: context.recipientName,
+    documentLabel: facts.issuedAs === "quotation" ? "quotation" : "proforma",
     companyName: facts.companyName ?? `Franchise ${facts.franchiseId}`,
     outletCount: facts.outletCount,
     expiryDate: messageDate(facts.dueDate),
@@ -72,7 +79,10 @@ export function buildTemplateVariables(
     invoiceNumber: facts.invoiceNumber,
     totalAnnual: formatMinorForDisplay(annual ?? facts.totalMinor),
     totalBiAnnual: biAnnual === null ? null : formatMinorForDisplay(biAnnual),
-    term: facts.term === "annually" ? "1 year" : "6 months",
+    totalCurrent: formatMinorForDisplay(facts.totalMinor),
+    otherTerm: other ? TERM_LABEL[other.term] : null,
+    totalOther: other ? formatMinorForDisplay(other.totalMinor) : null,
+    term: TERM_LABEL[facts.term],
     newExpiryDate: messageDate(newExpiry),
     amountPaid: formatMinorForDisplay(facts.totalMinor),
     taxInvoiceNumber: facts.taxInvoiceNumber ?? "",

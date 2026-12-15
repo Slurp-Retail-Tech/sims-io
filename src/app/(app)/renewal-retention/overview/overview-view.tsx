@@ -16,7 +16,9 @@ import {
 } from "@/components/ui/card"
 import { cn } from "@/lib/utils"
 
-import { daysLabel, KpiTile, longDate, money, PageHeader, Pill, plural, shortDateTime, TONE_DOT, TONE_TEXT } from "../ui"
+import { METRIC_HELP } from "@/lib/renewal/help-text"
+
+import { daysLabel, KpiTile, longDate, money, PageHeader, Pill, PilotScopeNotice, plural, shortDateTime, TONE_DOT, TONE_TEXT } from "../ui"
 import type { Tone } from "../ui"
 
 type Franchise = {
@@ -46,6 +48,7 @@ type Setup = { steps: SetupStep[]; doneCount: number; complete: boolean }
 type Overview = {
   setup?: Setup
   today: string
+  scopeLabel?: string | null
   lastRun: { finishedAt: string | null; status: string | null } | null
   kpis: {
     expiringIn30: { count: number; potentialMinor: number }
@@ -126,7 +129,7 @@ export function OverviewView() {
   const { kpis, funnel } = data
   const monthName = new Date(`${data.today}T00:00:00Z`).toLocaleString("en-GB", { month: "long", timeZone: "UTC" })
   const stages = [
-    { label: "Invoices raised", value: funnel.invoicesRaised, meta: "Proformas live in the invoicing window", tone: "gray" as Tone },
+    { label: "Invoices raised", value: funnel.invoicesRaised, meta: "Proformas created, drafts included (not cancelled or superseded)", tone: "gray" as Tone },
     { label: "Reminded", value: funnel.reminded ?? 0, meta: `${pct(funnel.reminded ?? 0, funnel.invoicesRaised)} sent at least one reminder`, tone: "blue" as Tone },
     { label: "Renewal link opened", value: funnel.linkOpened, meta: `${pct(funnel.linkOpened, funnel.invoicesRaised)} of invoices raised`, tone: "blue" as Tone },
     { label: "Payment initiated", value: funnel.sessionsStarted, meta: "Sessions created at CommercePay", tone: "amber" as Tone },
@@ -147,17 +150,21 @@ export function OverviewView() {
         </span>
       </PageHeader>
 
+      <PilotScopeNotice label={data.scopeLabel} />
+
       {data.setup && !data.setup.complete ? <SetupChecklistCard setup={data.setup} /> : null}
 
       <div className="grid gap-4 [grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr))]">
         <KpiTile
           label="Expiring in 30 days"
+          hint={METRIC_HELP.expiringIn30}
           value={String(kpis.expiringIn30.count)}
           meta={`${money(kpis.expiringIn30.potentialMinor)} at the default term`}
           onClick={() => router.push("/renewal-retention/renewal-due")}
         />
         <KpiTile
           label={`Collected in ${monthName}`}
+          hint={METRIC_HELP.collected}
           value={money(kpis.collectedThisMonth.amountMinor)}
           meta={`${pct(kpis.collectedThisMonth.amountMinor, kpis.collectedThisMonth.potentialMinor)} of ${money(kpis.collectedThisMonth.potentialMinor)} potential`}
           metaTone={kpis.collectedThisMonth.amountMinor > 0 ? "green" : "gray"}
@@ -165,12 +172,14 @@ export function OverviewView() {
         />
         <KpiTile
           label={`Retention · ${monthName} cohort`}
+          hint={METRIC_HELP.retention}
           value={pct(kpis.retention.renewed, kpis.retention.renewable)}
           meta={`${kpis.retention.renewed} renewed of ${kpis.retention.renewable} renewable`}
           onClick={() => router.push("/renewal-retention/analytics")}
         />
         <KpiTile
           label="Actions Required"
+          hint={METRIC_HELP.actions}
           value={String(kpis.actions.open)}
           meta={kpis.actions.blocking > 0 ? `${kpis.actions.blocking} block an invoice being raised` : "Nothing is blocked"}
           metaTone={kpis.actions.blocking > 0 ? "red" : "green"}

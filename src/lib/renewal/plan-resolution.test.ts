@@ -4,6 +4,9 @@ import test from "node:test"
 import {
   TERM_MONTHS,
   availableTerms,
+  agreedTermRefusal,
+  agreedTerms,
+  chooseInvoiceTerm,
   requiresOverrideApproval,
   resolvePlanForOutlet,
   resolvePriceForLine,
@@ -203,13 +206,55 @@ test("a plan with no bi-annual price does not offer six months", () => {
   assert.deepEqual(availableTerms(annualOnly, assignment()), ["annually"])
 })
 
-test("an assignment override supplies a term the catalog does not price", () => {
-  const annualOnly = plan({ priceBiAnnuallyMinor: null })
-  const withOverride = assignment({ overridePriceBiAnnuallyMinor: 65000 })
-  assert.deepEqual(availableTerms(annualOnly, withOverride), [
-    "annually",
-    "bi_annually",
-  ])
+test("an agreed price is offered only on the terms it covers; a catalog-priced outlet keeps both", () => {
+  // Owner decision, 8 Dec 2026 (rehearsal O2: RM 650 for six months beside RM 600 agreed for a year).
+  assert.deepEqual(availableTerms(plan(), assignment()), ["annually", "bi_annually"])
+  assert.deepEqual(availableTerms(plan(), null), ["annually", "bi_annually"])
+  assert.deepEqual(availableTerms(plan(), assignment({ overridePriceAnnuallyMinor: 60000 })), ["annually"])
+  assert.deepEqual(availableTerms(plan(), assignment({ overridePriceBiAnnuallyMinor: 65000 })), ["bi_annually"])
+  assert.deepEqual(
+    availableTerms(plan(), assignment({ overridePriceAnnuallyMinor: 110000, overridePriceBiAnnuallyMinor: 65000 })),
+    ["annually", "bi_annually"]
+  )
+  // A six-month agreed price supplies a term the catalog does not price.
+  assert.deepEqual(availableTerms(plan({ priceBiAnnuallyMinor: null }), assignment({ overridePriceBiAnnuallyMinor: 65000 })), ["bi_annually"])
+
+  assert.deepEqual(agreedTerms(null), [])
+  assert.deepEqual(agreedTerms(assignment()), [])
+  assert.equal(agreedTermRefusal(assignment(), "bi_annually"), null)
+  assert.equal(
+    agreedTermRefusal(assignment({ overridePriceAnnuallyMinor: 60000 }), "bi_annually"),
+    "It has an agreed price for 1 year only, so it is not offered on 6 months."
+  )
+  assert.equal(
+    agreedTermRefusal(assignment({ overridePriceBiAnnuallyMinor: 65000 }), "annually"),
+    "It has an agreed price for 6 months only, so it is not offered on 1 year."
+  )
+})
+
+test("the cycle invoices on the default term when the agreed price covers it, else on the term it does cover, and says why", () => {
+  // Yearly agreed price, six-month default: invoiced yearly at the agreed price.
+  const yearlyAgreed = assignment({ id: "77", defaultBillingPlan: "bi_annually", overridePriceAnnuallyMinor: 60000 })
+  const yearly = chooseInvoiceTerm(yearlyAgreed, "annually")
+  assert.equal(yearly.term, "annually")
+  assert.match(yearly.note ?? "", /assignment 77 has an agreed price for 1 year only/)
+  const yearlyPrice = resolvePriceForLine({ plan: plan(), assignment: yearlyAgreed, term: yearly.term, thresholdPercent: 60 })
+  assert.equal(yearlyPrice.status === "resolved" && yearlyPrice.effectiveMinor, 60000)
+
+  // Six-month agreed price, yearly default: invoiced on six months at the agreed price, never the catalog year.
+  const sixMonthAgreed = assignment({ id: "78", defaultBillingPlan: "annually", overridePriceBiAnnuallyMinor: 65000 })
+  const sixMonths = chooseInvoiceTerm(sixMonthAgreed, "annually")
+  assert.equal(sixMonths.term, "bi_annually")
+  assert.match(sixMonths.note ?? "", /assignment 78 has an agreed price for 6 months only/)
+  const sixMonthPrice = resolvePriceForLine({ plan: plan(), assignment: sixMonthAgreed, term: sixMonths.term, thresholdPercent: 15 })
+  assert.equal(sixMonthPrice.status === "resolved" && sixMonthPrice.effectiveMinor, 65000)
+
+  // Both terms agreed: the default stands, with no note.
+  const both = assignment({ defaultBillingPlan: "bi_annually", overridePriceAnnuallyMinor: 110000, overridePriceBiAnnuallyMinor: 65000 })
+  assert.deepEqual(chooseInvoiceTerm(both, "annually"), { term: "bi_annually", note: null })
+  // Catalog-priced: the default stands; with no assignment default the module default applies.
+  assert.deepEqual(chooseInvoiceTerm(assignment({ defaultBillingPlan: "bi_annually" }), "annually"), { term: "bi_annually", note: null })
+  assert.deepEqual(chooseInvoiceTerm(assignment({ overridePriceAnnuallyMinor: 60000 }), "bi_annually"), { term: "annually", note: null })
 })
 
 // ---------------------------------------------------------------------------
@@ -371,4 +416,111 @@ test("the approval check is available before any invoice exists", () => {
   assert.equal(requiresOverrideApproval(120000, 72000, DEFAULT_THRESHOLD), true)
   assert.equal(requiresOverrideApproval(120000, 110000, DEFAULT_THRESHOLD), false)
   assert.equal(requiresOverrideApproval(null, 110000, DEFAULT_THRESHOLD), false)
+})
+
+// The sheet's case from the code audit (5.2): catalog RM1,200.00, agreed
+// RM600.00 is 50% off, well past the 15% threshold.
+test("an approved agreed price beyond the threshold resolves and may be invoiced", () => {
+  const approved = assignment({ overridePriceAnnuallyMinor: 60000, approvalStatus: "approved" })
+  const resolution = resolvePlanForOutlet([approved], "9")
+  assert.equal(resolution.status, "resolved")
+
+  const price = resolvePriceForLine({
+    plan: plan(),
+    assignment: approved,
+    term: "annually",
+    thresholdPercent: DEFAULT_THRESHOLD,
+  })
+  assert.equal(price.status, "resolved")
+  if (price.status !== "resolved") return
+  assert.equal(price.effectiveMinor, 60000)
+  assert.equal(price.adjustmentMinor, -60000)
+  assert.equal(price.source, "assignment_override")
+  // Still reported as a departure past the threshold (AC15)...
+  assert.equal(price.requiresApproval, true)
+  // ...but the sign-off is on record, so it bills.
+  assert.equal(price.awaitingApproval, false)
+})
+
+test("an approval covers the agreed price on both terms", () => {
+  const approved = assignment({
+    overridePriceAnnuallyMinor: 60000,
+    overridePriceBiAnnuallyMinor: 35000,
+    approvalStatus: "approved",
+  })
+  const price = resolvePriceForLine({
+    plan: plan(),
+    assignment: approved,
+    term: "bi_annually",
+    thresholdPercent: DEFAULT_THRESHOLD,
+  })
+  assert.equal(price.status === "resolved" ? price.awaitingApproval : null, false)
+})
+
+test("a pending agreed price beyond the threshold still blocks", () => {
+  const pending = assignment({ overridePriceAnnuallyMinor: 60000, approvalStatus: "pending" })
+  assert.equal(resolvePlanForOutlet([pending], "9").status, "override_pending_approval")
+
+  // Defensive: priced directly, it is still awaiting approval.
+  const price = resolvePriceForLine({
+    plan: plan(),
+    assignment: pending,
+    term: "annually",
+    thresholdPercent: DEFAULT_THRESHOLD,
+  })
+  assert.equal(price.status === "resolved" ? price.requiresApproval : null, true)
+  assert.equal(price.status === "resolved" ? price.awaitingApproval : null, true)
+})
+
+test("a rejected agreed price still blocks", () => {
+  const rejected = assignment({ overridePriceAnnuallyMinor: 60000, approvalStatus: "rejected" })
+  assert.equal(resolvePlanForOutlet([rejected], "9").status, "override_rejected")
+  const price = resolvePriceForLine({
+    plan: plan(),
+    assignment: rejected,
+    term: "annually",
+    thresholdPercent: DEFAULT_THRESHOLD,
+  })
+  assert.equal(price.status === "resolved" ? price.awaitingApproval : null, true)
+})
+
+test("an agreed price inside the threshold is unchanged: applied, nothing awaited", () => {
+  const auto = assignment({ overridePriceAnnuallyMinor: 114000 })
+  assert.equal(resolvePlanForOutlet([auto], "9").status, "resolved")
+  const price = resolvePriceForLine({
+    plan: plan(),
+    assignment: auto,
+    term: "annually",
+    thresholdPercent: DEFAULT_THRESHOLD,
+  })
+  assert.equal(price.status === "resolved" ? price.requiresApproval : null, false)
+  assert.equal(price.status === "resolved" ? price.awaitingApproval : null, false)
+})
+
+test("an auto-applied agreed price pushed past the threshold later still blocks", () => {
+  // Saved inside the threshold (not_required), then the catalog or the
+  // threshold moved. Nobody signed off at this variance, so it waits.
+  const auto = assignment({ overridePriceAnnuallyMinor: 60000, approvalStatus: "not_required" })
+  const price = resolvePriceForLine({
+    plan: plan(),
+    assignment: auto,
+    term: "annually",
+    thresholdPercent: DEFAULT_THRESHOLD,
+  })
+  assert.equal(price.status === "resolved" ? price.awaitingApproval : null, true)
+})
+
+test("a one-off price past the threshold is unchanged by the assignment's approval", () => {
+  // Measured against the approved RM600.00 agreed price, RM300.00 is 50% off.
+  const approved = assignment({ overridePriceAnnuallyMinor: 60000, approvalStatus: "approved" })
+  const price = resolvePriceForLine({
+    plan: plan(),
+    assignment: approved,
+    term: "annually",
+    cycleOverrideMinor: 30000,
+    thresholdPercent: DEFAULT_THRESHOLD,
+  })
+  assert.equal(price.status === "resolved" ? price.source : null, "cycle_override")
+  assert.equal(price.status === "resolved" ? price.requiresApproval : null, true)
+  assert.equal(price.status === "resolved" ? price.awaitingApproval : null, true)
 })

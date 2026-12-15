@@ -2,9 +2,10 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import test from "node:test"
 
-import { PDFDocument } from "pdf-lib"
+import { PDFArray, PDFDocument, PDFRawStream, decodePDFRawStream } from "pdf-lib"
+import type { PDFObject } from "pdf-lib"
 
-import { buildDocumentContent } from "../renewal/document-content.ts"
+import { RENEWAL_TERMS_LINES, buildDocumentContent } from "../renewal/document-content.ts"
 import type { DocumentSource } from "../renewal/document-content.ts"
 import { formatDocumentDate, renderRenewalDocument } from "./renewal-documents.ts"
 import type { RenewalDocument } from "./renewal-documents.ts"
@@ -20,6 +21,7 @@ function source(overrides: Partial<DocumentSource> = {}): DocumentSource {
     paidVia: null,
     paymentReference: null,
     companyName: "Kedai Kopi Sdn Bhd",
+    franchiseName: "Kedai Kopi",
     franchiseId: "501",
     paymentEmail: null,
     isGrouped: false,
@@ -136,9 +138,123 @@ test("receipt and tax invoice render with the titles the page uses", async () =>
   assert.equal(tax.getTitle(), "TAX INVOICE INV-2026/10-003")
 })
 
+test("a discounted, six-month document with bank remarks renders as one page", async () => {
+  const bytes = await renderRenewalDocument(
+    document({
+      term: "bi_annually",
+      periodEnd: "2027-04-02",
+      paymentTerm: "NET30",
+      salesAgent: "Aisyah Contoh",
+      bankTransferRemarks:
+        "Bank transfer: Sample Bank 0000 1111 2222, Sample Company Sdn Bhd\nPut your outlet name in the reference.\nEmail proof to renewals@example.test.",
+      lines: [
+        {
+          ...source().lines[0],
+          outletName: "Outlet Three, Bangsar",
+          shipToAddress: "12, Jalan Contoh 3\n50480 Kuala Lumpur",
+          catalogMinor: 120000,
+          adjustmentMinor: -20000,
+          amountMinor: 100000,
+        },
+      ],
+      totals: { subtotalMinor: 100000, taxRatePercent: 0, taxMinor: 0, totalMinor: 100000 },
+    })
+  )
+  assert.equal(Buffer.from(bytes.slice(0, 5)).toString(), "%PDF-")
+  const parsed = await PDFDocument.load(bytes)
+  assert.equal(parsed.getPageCount(), 1)
+})
+
+test("a grouped invoice carries each outlet's address on its line and stays on the pages the items need", async () => {
+  const lines = Array.from({ length: 20 }, (_, index) => ({
+    outletId: String(index + 1),
+    outletName: `Outlet ${index + 1}, Jalan Sampel`,
+    licensePlan: "premium",
+    previousValidUntil: "2026-10-02",
+    newValidUntil: null,
+    catalogMinor: 70000,
+    adjustmentMinor: -5000,
+    amountMinor: 65000,
+    shipToAddress: `${index + 1}, Jalan Sampel ${index + 1}\nTaman Contoh\n50480 Kuala Lumpur`,
+  }))
+  const bytes = await renderRenewalDocument(
+    document({
+      isGrouped: true,
+      outletCount: 20,
+      lines,
+      totals: { subtotalMinor: 65000 * 20, taxRatePercent: 0, taxMinor: 0, totalMinor: 65000 * 20 },
+    })
+  )
+  const parsed = await PDFDocument.load(bytes)
+  // Grouped Ship To no longer repeats twenty outlets and addresses above the
+  // table, so the pages come from the items alone.
+  assert.ok(parsed.getPageCount() <= 4, `expected at most 4 pages, got ${parsed.getPageCount()}`)
+})
+
 test("dates are read literally, never through the local timezone", () => {
   assert.equal(formatDocumentDate("2026-10-15"), "15 Oct 2026")
   assert.equal(formatDocumentDate("2026-10-15 00:30:00.000"), "15 Oct 2026")
   assert.equal(formatDocumentDate(null), "-")
   assert.equal(formatDocumentDate("not a date"), "not a date")
+})
+
+/** The text drawn on each page, one string per page (standard fonts write WinAnsi hex strings). */
+async function pageTexts(bytes: Uint8Array): Promise<string[]> {
+  const parsed = await PDFDocument.load(bytes)
+  return parsed.getPages().map((page) => {
+    const contents: PDFObject | undefined = page.node.Contents()
+    const streams = contents instanceof PDFArray ? contents.asArray().map((ref) => parsed.context.lookup(ref)) : [contents]
+    let operators = ""
+    for (const stream of streams) {
+      if (stream instanceof PDFRawStream) {
+        operators += Buffer.from(decodePDFRawStream(stream).decode()).toString("latin1")
+      }
+    }
+    return [...operators.matchAll(/<([0-9A-Fa-f]*)>\s*Tj/g)]
+      .map((match) => Buffer.from(match[1], "hex").toString("latin1"))
+      .join("\n")
+  })
+}
+
+test("the TERMS & CONDITIONS heading always starts the page its first lines are on", async () => {
+  // Rehearsal B3: on PIR-2027/02-025 the heading sat at the foot of page 1
+  // and the terms began on page 2. Walk the bank remarks and the outlet
+  // count through enough layouts that the heading lands at every height.
+  const firstTerm = RENEWAL_TERMS_LINES[0].slice(0, 30)
+  const remarks = Array.from({ length: 8 }, (_, index) => `Remark line ${index + 1}: Sample Bank 0000 1111 2222`)
+  let checked = 0
+  let spilled = 0
+  for (let outlets = 1; outlets <= 12; outlets += 1) {
+    for (let remarkCount = 0; remarkCount <= 8; remarkCount += 1) {
+      const lines = Array.from({ length: outlets }, (_, index) => ({
+        ...source().lines[0],
+        outletId: String(index + 1),
+        outletName: `Outlet ${index + 1}, Jalan Sampel`,
+        shipToAddress: index % 3 === 0 ? `${index + 1}, Jalan Sampel\n50480 Kuala Lumpur` : null,
+      }))
+      const texts = await pageTexts(
+        await renderRenewalDocument(
+          document({
+            isGrouped: outlets > 1,
+            outletCount: outlets,
+            bankTransferRemarks: remarks.slice(0, remarkCount).join("\n"),
+            lines,
+            totals: { subtotalMinor: 120000 * outlets, taxRatePercent: 0, taxMinor: 0, totalMinor: 120000 * outlets },
+          })
+        )
+      )
+      const headingPage = texts.findIndex((text) => text.includes("TERMS & CONDITIONS"))
+      const termsPage = texts.findIndex((text) => text.includes(firstTerm))
+      assert.ok(headingPage >= 0 && termsPage >= 0, "heading and terms are both drawn")
+      assert.equal(
+        headingPage,
+        termsPage,
+        `${outlets} outlet(s), ${remarkCount} remark line(s): heading on page ${headingPage + 1}, terms on page ${termsPage + 1}`
+      )
+      checked += 1
+      if (texts.length > 1) spilled += 1
+    }
+  }
+  assert.equal(checked, 108)
+  assert.ok(spilled > 0, "some layouts run past page 1, so page breaks are exercised")
 })

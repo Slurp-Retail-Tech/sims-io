@@ -25,6 +25,10 @@ export default async function MessageTemplatesPage() {
     whatsappBody: template.whatsappBody ? renderTemplate(template.whatsappBody, SAMPLE_VARIABLES) : null,
     whatsappButton: template.whatsappButton,
     whatsappNote: template.whatsappNote,
+    whatsappV3: template.whatsappV3
+      ? { ...template.whatsappV3, body: renderTemplate(template.whatsappV3.body, SAMPLE_VARIABLES) }
+      : null,
+    whatsappV3InUse: settings?.whatsappV3TemplatesEnabled ?? false,
     emailSubject: renderTemplate(template.emailSubject, SAMPLE_VARIABLES),
     emailBody: renderTemplate(template.emailBody, SAMPLE_VARIABLES),
     emailNote: template.emailNote,

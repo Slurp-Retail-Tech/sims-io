@@ -14,9 +14,16 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import { useToast } from "@/components/toast-provider"
 import { cn } from "@/lib/utils"
 
-import { daysLabel, longDate, money, PageHeader, Pill, plural, TERM_LABEL, TONE_TEXT } from "../ui"
+import { BillingSwitchesDialog } from "../billing-switches-dialog"
+import type { BillingSwitchesTarget } from "../billing-switches-dialog"
+import { NewRenewalDialog } from "../invoices/new-renewal-dialog"
+import { NonRenewalDialog } from "../non-renewal-dialog"
+import type { NonRenewalTarget } from "../non-renewal-dialog"
+import { RENEWAL_STATE_HELP } from "@/lib/renewal/help-text"
+import { daysLabel, Hint, longDate, money, PageHeader, Pill, plural, TERM_LABEL, TONE_TEXT } from "../ui"
 import type { Tone } from "../ui"
 
 type ListOutlet = {
@@ -31,6 +38,7 @@ type ListOutlet = {
   priceMinor: number | null
   state: string
   blockingReasons: string[]
+  nonRenewal: { reason: string; label: string; note: string | null } | null
   invoice: { id: string; number: string; status: string; openCount: number; term: string | null } | null
 }
 
@@ -101,7 +109,19 @@ function monthLabel(month: string): string {
  * Filters run in the browser. The list is a bounded working view, so a
  * search that round-tripped would only add latency.
  */
-export function RenewalListView({ actionCount }: { actionCount: number }) {
+export function RenewalListView({
+  actionCount,
+  canCreate,
+  canManageSubscriptions,
+}: {
+  actionCount: number
+  canCreate: boolean
+  canManageSubscriptions: boolean
+}) {
+  const [switchesFor, setSwitchesFor] = React.useState<BillingSwitchesTarget | null>(null)
+  const [creatingFor, setCreatingFor] = React.useState<{ franchiseId: string; outletId: string } | null>(null)
+  const [reasonTarget, setReasonTarget] = React.useState<NonRenewalTarget | null>(null)
+  const { showToast } = useToast()
   const [franchises, setFranchises] = React.useState<ListFranchise[]>([])
   const [months, setMonths] = React.useState<string[]>([])
   const [loading, setLoading] = React.useState(true)
@@ -321,9 +341,11 @@ export function RenewalListView({ actionCount }: { actionCount: number }) {
                   <span className="min-w-[7rem] shrink-0 text-right text-[0.9375rem] font-semibold tabular-nums">
                     {franchise.totalMinor === null ? "—" : money(franchise.totalMinor)}
                   </span>
-                  <Pill tone={STATE_TONE[franchise.state] ?? "gray"} className="shrink-0 px-2.5 py-[0.1875rem]">
-                    {franchise.stateLabel}
-                  </Pill>
+                  <Hint content={RENEWAL_STATE_HELP[franchise.state]} className="shrink-0">
+                    <Pill tone={STATE_TONE[franchise.state] ?? "gray"} className="px-2.5 py-[0.1875rem]">
+                      {franchise.stateLabel}
+                    </Pill>
+                  </Hint>
                 </button>
 
                 {isOpen ? (
@@ -332,6 +354,19 @@ export function RenewalListView({ actionCount }: { actionCount: number }) {
                       <div className={cn("flex items-start gap-2 border-b px-5 py-2.5 text-[0.8125rem]", NOTE_CLASSES[franchise.noteTone ?? "muted"])}>
                         <Info className="mt-0.5 size-3.5 shrink-0" />
                         <span>{franchise.note}</span>
+                      </div>
+                    ) : null}
+                    {canManageSubscriptions ? (
+                      <div className="flex justify-end border-b px-5 py-1.5">
+                        <button
+                          type="button"
+                          className="text-primary text-xs hover:underline"
+                          onClick={() =>
+                            setSwitchesFor({ franchiseId: franchise.franchiseId, label: franchise.name ?? `Franchise ${franchise.franchiseId}` })
+                          }
+                        >
+                          Billing switches: grouped invoice, hold, reseller, active
+                        </button>
                       </div>
                     ) : null}
                     <div className={cn("text-muted-foreground grid gap-3 border-b px-5 py-2 text-[11px] tracking-[0.05em] uppercase", OUTLET_GRID)}>
@@ -354,6 +389,46 @@ export function RenewalListView({ actionCount }: { actionCount: number }) {
                           <span className="text-muted-foreground text-xs">
                             {outlet.blockingReasons.length > 0 ? outlet.blockingReasons.join(", ") : outlet.resolvedFrom}
                           </span>
+                          {outlet.nonRenewal ? (
+                            <span className="mt-1 flex flex-wrap items-center gap-1.5">
+                              <Pill tone="red" className="font-medium">
+                                Not renewing · {outlet.nonRenewal.label}
+                              </Pill>
+                              {canCreate ? (
+                                <button
+                                  type="button"
+                                  className="text-muted-foreground text-xs hover:underline"
+                                  onClick={() =>
+                                    setReasonTarget({
+                                      franchiseId: franchise.franchiseId,
+                                      outletIds: [outlet.outletId],
+                                      label: outlet.outletName ?? `Outlet ${outlet.outletId}`,
+                                      current: outlet.nonRenewal,
+                                    })
+                                  }
+                                >
+                                  Change
+                                </button>
+                              ) : null}
+                            </span>
+                          ) : canCreate && outlet.billedBy === "slurp" && outlet.state !== "renewed" ? (
+                            <button
+                              type="button"
+                              className={cn(
+                                "mt-1 self-start text-xs hover:underline",
+                                outlet.state === "non_renewed" ? "text-primary" : "text-muted-foreground"
+                              )}
+                              onClick={() =>
+                                setReasonTarget({
+                                  franchiseId: franchise.franchiseId,
+                                  outletIds: [outlet.outletId],
+                                  label: outlet.outletName ?? `Outlet ${outlet.outletId}`,
+                                })
+                              }
+                            >
+                              {outlet.state === "non_renewed" ? "Record why it did not renew" : "Not renewing…"}
+                            </button>
+                          ) : null}
                         </span>
                         <span className="text-right whitespace-nowrap tabular-nums">
                           {outlet.priceMinor === null || outlet.billedBy === "reseller" ? "—" : money(outlet.priceMinor)}
@@ -373,9 +448,20 @@ export function RenewalListView({ actionCount }: { actionCount: number }) {
                               </span>
                             </>
                           ) : (
-                            <span className="text-muted-foreground text-xs">
-                              {outlet.billedBy === "reseller" ? "Reseller-billed" : outlet.blockingReasons[0] ?? "—"}
-                            </span>
+                            <>
+                              <span className="text-muted-foreground text-xs">
+                                {outlet.billedBy === "reseller" ? "Reseller-billed" : outlet.blockingReasons[0] ?? "—"}
+                              </span>
+                              {canCreate && outlet.billedBy === "slurp" && !outlet.billingHold ? (
+                                <button
+                                  type="button"
+                                  className="text-primary self-start text-xs hover:underline"
+                                  onClick={() => setCreatingFor({ franchiseId: franchise.franchiseId, outletId: outlet.outletId })}
+                                >
+                                  Create document now
+                                </button>
+                              ) : null}
+                            </>
                           )}
                         </span>
                       </div>
@@ -387,6 +473,35 @@ export function RenewalListView({ actionCount }: { actionCount: number }) {
           })}
         </div>
       )}
+      <NonRenewalDialog
+        target={reasonTarget}
+        onOpenChange={(open) => {
+          if (!open) setReasonTarget(null)
+        }}
+        onSaved={(message) => {
+          showToast(message, "success")
+          setReasonTarget(null)
+          void load()
+        }}
+      />
+
+      <BillingSwitchesDialog
+        target={switchesFor}
+        canManage={canManageSubscriptions}
+        onOpenChange={(open) => {
+          if (!open) setSwitchesFor(null)
+        }}
+        onChanged={() => void load()}
+      />
+
+      <NewRenewalDialog
+        open={creatingFor !== null}
+        onOpenChange={(open) => {
+          if (!open) setCreatingFor(null)
+        }}
+        initialFranchiseId={creatingFor?.franchiseId ?? null}
+        initialOutletId={creatingFor?.outletId ?? null}
+      />
     </div>
   )
 }

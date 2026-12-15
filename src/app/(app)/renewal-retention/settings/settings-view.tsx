@@ -4,6 +4,7 @@ import * as React from "react"
 import { X } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Card,
   CardContent,
@@ -15,6 +16,7 @@ import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { useToast } from "@/components/toast-provider"
 import type { SellerBlock } from "@/lib/renewal/seller"
+import { describeCycleScope } from "@/lib/renewal/cycle-scope"
 import { buildSettingsTimeline } from "@/lib/renewal/settings-timeline"
 import type { SettingsTimeline } from "@/lib/renewal/settings-timeline"
 import { cn } from "@/lib/utils"
@@ -36,13 +38,29 @@ type Settings = {
   maxSessionRetries: number
   receiptPollCeilingSeconds: number
   respondioWhatsappChannelId: string | null
+  whatsappV3TemplatesEnabled: boolean
   bukkuDescriptionFormat: string | null
+  bukkuAccountCode: string | null
+  bukkuTaxCode: string | null
+  bukkuClassificationCode: string | null
   sellerName: string | null
   sellerRegistrationNo: string | null
   sellerAddress: string | null
   sellerContact: string | null
+  paymentTerm: string | null
+  bankTransferRemarks: string | null
+  defaultSalesAgent: string | null
+  cycleScopeExpiryFrom: string | null
+  cycleScopeFranchiseIds: string[]
+  proformaNumberPrefix: string
+  quotationNumberPrefix: string
+  taxInvoiceNumberPrefix: string
+  posClosedStatuses: string[]
   updatedAt: string | null
 }
+
+/** The cadence agreed for the pilot: reminders at T-30, 15, 5 and 1, checked from 45 days out. */
+const PILOT_CADENCE = { offsets: [30, 15, 5, 1], readinessWindowDays: 45 }
 
 type Draft = {
   readinessWindowDays: string
@@ -57,10 +75,22 @@ type Draft = {
   maxSessionRetries: string
   respondioWhatsappChannelId: string
   bukkuDescriptionFormat: string
+  bukkuAccountCode: string
+  bukkuTaxCode: string
+  bukkuClassificationCode: string
   sellerName: string
   sellerRegistrationNo: string
   sellerAddress: string
   sellerContact: string
+  paymentTerm: string
+  bankTransferRemarks: string
+  defaultSalesAgent: string
+  cycleScopeExpiryFrom: string
+  cycleScopeFranchiseIds: string
+  proformaNumberPrefix: string
+  quotationNumberPrefix: string
+  taxInvoiceNumberPrefix: string
+  posClosedStatuses: string
 }
 
 function toDraft(settings: Settings): Draft {
@@ -77,10 +107,22 @@ function toDraft(settings: Settings): Draft {
     maxSessionRetries: String(settings.maxSessionRetries),
     respondioWhatsappChannelId: settings.respondioWhatsappChannelId ?? "",
     bukkuDescriptionFormat: settings.bukkuDescriptionFormat ?? "",
+    bukkuAccountCode: settings.bukkuAccountCode ?? "",
+    bukkuTaxCode: settings.bukkuTaxCode ?? "",
+    bukkuClassificationCode: settings.bukkuClassificationCode ?? "",
     sellerName: settings.sellerName ?? "",
     sellerRegistrationNo: settings.sellerRegistrationNo ?? "",
     sellerAddress: settings.sellerAddress ?? "",
     sellerContact: settings.sellerContact ?? "",
+    paymentTerm: settings.paymentTerm ?? "",
+    bankTransferRemarks: settings.bankTransferRemarks ?? "",
+    defaultSalesAgent: settings.defaultSalesAgent ?? "",
+    cycleScopeExpiryFrom: settings.cycleScopeExpiryFrom ?? "",
+    cycleScopeFranchiseIds: settings.cycleScopeFranchiseIds.join(", "),
+    proformaNumberPrefix: settings.proformaNumberPrefix,
+    quotationNumberPrefix: settings.quotationNumberPrefix,
+    taxInvoiceNumberPrefix: settings.taxInvoiceNumberPrefix,
+    posClosedStatuses: settings.posClosedStatuses.join(", "),
   }
 }
 
@@ -103,6 +145,7 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
   const [fieldErrors, setFieldErrors] = React.useState<Record<string, string>>({})
   const [saving, setSaving] = React.useState(false)
   const [toggling, setToggling] = React.useState(false)
+  const [switchingTemplates, setSwitchingTemplates] = React.useState(false)
 
   const load = React.useCallback(async () => {
     setLoading(true)
@@ -174,6 +217,20 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
     }
   }
 
+  async function toggleV3Templates(next: boolean) {
+    setSwitchingTemplates(true)
+    try {
+      const ok = await patch({ whatsappV3TemplatesEnabled: next })
+      if (ok) {
+        showToast(next ? "Reminders now use the _v3 WhatsApp templates." : "Reminders are back on the _v2 WhatsApp templates.", "success")
+      }
+    } catch {
+      showToast("Unable to reach the server. Try again.", "error")
+    } finally {
+      setSwitchingTemplates(false)
+    }
+  }
+
   async function save() {
     if (!draft) return
     setSaving(true)
@@ -192,10 +249,22 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
         maxSessionRetries: draft.maxSessionRetries,
         respondioWhatsappChannelId: draft.respondioWhatsappChannelId,
         bukkuDescriptionFormat: draft.bukkuDescriptionFormat,
+        bukkuAccountCode: draft.bukkuAccountCode,
+        bukkuTaxCode: draft.bukkuTaxCode,
+        bukkuClassificationCode: draft.bukkuClassificationCode,
         sellerName: draft.sellerName,
         sellerRegistrationNo: draft.sellerRegistrationNo,
         sellerAddress: draft.sellerAddress,
         sellerContact: draft.sellerContact,
+        paymentTerm: draft.paymentTerm,
+        bankTransferRemarks: draft.bankTransferRemarks,
+        defaultSalesAgent: draft.defaultSalesAgent,
+        cycleScopeExpiryFrom: draft.cycleScopeExpiryFrom,
+        cycleScopeFranchiseIds: draft.cycleScopeFranchiseIds,
+        proformaNumberPrefix: draft.proformaNumberPrefix,
+        quotationNumberPrefix: draft.quotationNumberPrefix,
+        taxInvoiceNumberPrefix: draft.taxInvoiceNumberPrefix,
+        posClosedStatuses: draft.posClosedStatuses,
       })
       if (ok) {
         showToast("Settings saved.", "success")
@@ -335,8 +404,20 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
                   ) : null}
                 </div>
                 {fieldErrors.reminderOffsets ? <p className="text-destructive mt-1 text-xs">{fieldErrors.reminderOffsets}</p> : null}
+                {canManage ? (
+                  <button
+                    type="button"
+                    className="text-primary mt-1.5 text-xs hover:underline"
+                    onClick={() => {
+                      setOffsets([...PILOT_CADENCE.offsets])
+                      setDraft({ ...draft, readinessWindowDays: String(PILOT_CADENCE.readinessWindowDays) })
+                    }}
+                  >
+                    Use the pilot cadence: T-30, T-15, T-5, T-1, checked from 45 days out
+                  </button>
+                ) : null}
               </div>
-              {field("readinessWindowDays", "Readiness window", "Days ahead the nightly run checks plan and PIC without invoicing", { inputMode: "numeric" })}
+              {field("readinessWindowDays", "Readiness window", "Days ahead the nightly run checks plan and PIC without invoicing. At least the furthest offset", { inputMode: "numeric" })}
               <div className="flex items-center justify-between gap-4 border-b pb-2.5">
                 <span className="flex min-w-0 flex-col">
                   <span className="text-sm">Send window</span>
@@ -352,6 +433,22 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
                 </span>
               </div>
               {field("respondioWhatsappChannelId", "WhatsApp channel id", "Respond.io channel used for every template send; blank falls back to the environment", { className: "h-8 w-40 shrink-0" })}
+              <label htmlFor="whatsappV3TemplatesEnabled" className="flex items-center justify-between gap-4 border-b pb-2.5">
+                <span className="flex min-w-0 flex-col">
+                  <span className="text-sm">Use the term-neutral WhatsApp reminders (_v3)</span>
+                  <span className="text-muted-foreground text-xs text-pretty">
+                    Turn on only after Meta has approved renewal_reminder_first_v3 and renewal_reminder_second_v3. While
+                    off, the approved _v2 reminders are used, and an invoice whose agreed price covers one term only gets
+                    those two reminders by email only, because _v2 offers a 1-year or 6-month choice.
+                  </span>
+                </span>
+                <Checkbox
+                  id="whatsappV3TemplatesEnabled"
+                  checked={settings.whatsappV3TemplatesEnabled}
+                  disabled={!canManage || switchingTemplates}
+                  onCheckedChange={(checked) => void toggleV3Templates(checked === true)}
+                />
+              </label>
               {field("maxSessionRetries", "Max session retries", "Failed payment session attempts before the renewal PIC is notified", { inputMode: "numeric" })}
             </div>
           </CardContent>
@@ -392,7 +489,10 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
               </div>
               {field("sessionExpiryMinutes", "Payment session expiry (minutes)", "CommercePay expiredInMinutes. 1440 is a day", { inputMode: "numeric" })}
               {field("receiptPollCeilingSeconds", "Receipt page wait (seconds)", "How long the page waits for the payment to confirm before promising the documents by email. 10 to 600", { inputMode: "numeric" })}
-              {field("bukkuDescriptionFormat", "Bukku line description", "Composed from {plan}, {outlet} and {period}", { className: "h-8 w-44 shrink-0" })}
+              {field("bukkuDescriptionFormat", "Bukku line description", "Blank uses the document heading and period. Or compose from {heading}, {plan}, {outlet} and {period}", { className: "h-8 w-44 shrink-0" })}
+              {field("bukkuAccountCode", "Bukku income account", "The account code every exported line is booked to. Bukku requires one", { className: "h-8 w-28 shrink-0" })}
+              {field("bukkuTaxCode", "Bukku tax code", "Named on lines only while the tax rate is above 0", { className: "h-8 w-28 shrink-0" })}
+              {field("bukkuClassificationCode", "MyInvois classification", "Classification code on every line, e.g. 022 for Others", { className: "h-8 w-28 shrink-0" })}
               {canManage ? (
                 <Button size="sm" className="self-start" disabled={saving} onClick={() => void save()}>
                   {saving ? "Saving…" : "Save settings"}
@@ -405,6 +505,15 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
           </CardContent>
         </Card>
       </div>
+
+      <PilotScopeCard
+        draft={draft}
+        setDraft={setDraft}
+        fieldErrors={fieldErrors}
+        canManage={canManage}
+        saving={saving}
+        onSave={() => void save()}
+      />
 
       <Card>
         <CardHeader>
@@ -474,6 +583,51 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
               </SellerField>
             </div>
           </div>
+          <div className="mt-5 grid gap-5 border-t pt-5 [grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))]">
+            <div className="flex flex-col gap-3.5">
+              <SellerField
+                label="Payment term"
+                hint="Printed in the document's details, e.g. NET30. Blank prints no row."
+                error={fieldErrors.paymentTerm}
+              >
+                <Input
+                  value={draft.paymentTerm}
+                  onChange={(event) => setDraft({ ...draft, paymentTerm: event.target.value })}
+                  placeholder="NET30"
+                  disabled={!canManage}
+                  maxLength={40}
+                />
+              </SellerField>
+              <SellerField
+                label="Sales agent"
+                hint="The account manager named on every document. A franchise can name its own on Billing Profiles. Blank prints no row."
+                error={fieldErrors.defaultSalesAgent}
+              >
+                <Input
+                  value={draft.defaultSalesAgent}
+                  onChange={(event) => setDraft({ ...draft, defaultSalesAgent: event.target.value })}
+                  placeholder="Aisyah Rahman"
+                  disabled={!canManage}
+                  maxLength={120}
+                />
+              </SellerField>
+            </div>
+            <SellerField
+              label="Bank transfer remarks"
+              hint="Bank, account number, account name, and where to send proof of payment. One line per printed line, up to 8. Blank hides the block; the online payment link is unaffected."
+              error={fieldErrors.bankTransferRemarks}
+            >
+              <Textarea
+                rows={6}
+                value={draft.bankTransferRemarks}
+                onChange={(event) => setDraft({ ...draft, bankTransferRemarks: event.target.value })}
+                placeholder={
+                  "Bank transfer: Sample Bank 0000 0000 0000, Slurp Retail Tech Sdn Bhd\nWrite your outlet name in the transfer reference.\nEmail the proof of payment to renewals@getslurp.com."
+                }
+                disabled={!canManage}
+              />
+            </SellerField>
+          </div>
           <div className="mt-4 flex flex-wrap items-center gap-2">
             {canManage ? (
               <Button size="sm" disabled={saving} onClick={() => void save()}>
@@ -486,6 +640,9 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
                 sellerRegistrationNo: draft.sellerRegistrationNo,
                 sellerAddress: draft.sellerAddress,
                 sellerContact: draft.sellerContact,
+                paymentTerm: draft.paymentTerm,
+                bankTransferRemarks: draft.bankTransferRemarks,
+                defaultSalesAgent: draft.defaultSalesAgent,
               }}
               fallback={sellerFallback}
               taxRatePercent={previewTaxRate(draft.taxRatePercent, settings.taxRatePercent)}
@@ -498,6 +655,118 @@ export function SettingsView({ canManage }: { canManage: boolean }) {
   )
 }
 
+/**
+ * The pilot scope and the document number prefixes. The scope sentence
+ * redraws as it is typed, matching what Overview and Actions Required will
+ * say once it is saved.
+ */
+function PilotScopeCard({
+  draft,
+  setDraft,
+  fieldErrors,
+  canManage,
+  saving,
+  onSave,
+}: {
+  draft: Draft
+  setDraft: (draft: Draft) => void
+  fieldErrors: Record<string, string>
+  canManage: boolean
+  saving: boolean
+  onSave: () => void
+}) {
+  const typedIds = [...new Set(draft.cycleScopeFranchiseIds.split(/[\s,;]+/).map((id) => id.trim()).filter(Boolean))]
+  const sentence =
+    describeCycleScope({
+      expiryFrom: /^\d{4}-\d{2}-\d{2}$/.test(draft.cycleScopeExpiryFrom) ? draft.cycleScopeExpiryFrom : null,
+      franchiseIds: typedIds,
+    }) ?? "No pilot scope: the nightly check covers every outlet."
+  const prefix = (key: "proformaNumberPrefix" | "quotationNumberPrefix" | "taxInvoiceNumberPrefix", label: string) => (
+    <SellerField label={label} hint={`${draft[key] || "?"}-2027/02-001`} error={fieldErrors[key]}>
+      <Input
+        value={draft[key]}
+        onChange={(event) => setDraft({ ...draft, [key]: event.target.value.toUpperCase() })}
+        disabled={!canManage}
+        maxLength={6}
+        className="w-28 font-mono"
+      />
+    </SellerField>
+  )
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Pilot scope, closed outlets and document numbers</CardTitle>
+        <CardDescription className="text-pretty">
+          The scope limits which outlets the nightly check invoices, lists in Actions Required and reminds. Invoices
+          already raised, payments and New renewal are never limited. Leave both blank to cover every outlet.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <div className="grid gap-5 [grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))]">
+          <SellerField
+            label="Outlets expiring from"
+            hint="Outlets expiring before this date are left alone. Blank for no date limit."
+            error={fieldErrors.cycleScopeExpiryFrom}
+          >
+            <Input
+              type="date"
+              value={draft.cycleScopeExpiryFrom}
+              onChange={(event) => setDraft({ ...draft, cycleScopeExpiryFrom: event.target.value })}
+              disabled={!canManage}
+              className="w-44"
+            />
+          </SellerField>
+          <SellerField
+            label="Franchises (FID)"
+            hint="Separated by commas. Blank for every franchise."
+            error={fieldErrors.cycleScopeFranchiseIds}
+          >
+            <Input
+              value={draft.cycleScopeFranchiseIds}
+              onChange={(event) => setDraft({ ...draft, cycleScopeFranchiseIds: event.target.value })}
+              placeholder="1358, 1782"
+              disabled={!canManage}
+            />
+          </SellerField>
+        </div>
+        <p className="rounded-md border border-sky-500/30 bg-sky-500/8 px-3 py-2 text-[0.8125rem] text-sky-900 dark:text-sky-100">
+          {sentence}
+        </p>
+        <SellerField
+          label="POS statuses that mean closed"
+          hint="Fill this only with POS status values that mean the outlet has closed for good, not ones about the licence (an expired or lapsed outlet still has to renew). The nightly sync switches outlets with these statuses off for renewals, and back on when POS stops reporting them. Outlets staff switched on or off by hand are never changed. Separated by commas, any case. Blank: POS status never switches an outlet off."
+          error={fieldErrors.posClosedStatuses}
+        >
+          <Input
+            value={draft.posClosedStatuses}
+            onChange={(event) => setDraft({ ...draft, posClosedStatuses: event.target.value })}
+            placeholder="Permanently closed"
+            disabled={!canManage}
+          />
+        </SellerField>
+        <div>
+          <div className="text-sm">Document number prefixes</div>
+          <p className="text-muted-foreground mb-2 text-xs text-pretty">
+            2 to 6 capital letters, different for each document. Each prefix keeps its own monthly counter, so a new
+            prefix starts at 001 and no number is ever issued twice. Documents already issued keep their numbers.
+          </p>
+          <div className="flex flex-wrap gap-5">
+            {prefix("proformaNumberPrefix", "Proforma")}
+            {prefix("quotationNumberPrefix", "Quotation")}
+            {prefix("taxInvoiceNumberPrefix", "Tax invoice")}
+          </div>
+        </div>
+        {canManage ? (
+          <Button size="sm" className="self-start" disabled={saving} onClick={onSave}>
+            {saving ? "Saving…" : "Save settings"}
+          </Button>
+        ) : null}
+      </CardContent>
+    </Card>
+  )
+}
+
 /** The form's tax rate when it is a usable number, otherwise the saved one. */
 function previewTaxRate(typed: string, saved: number): number {
   const value = Number(typed.trim())
@@ -506,7 +775,15 @@ function previewTaxRate(typed: string, saved: number): number {
 
 /** Whether the form differs from what is saved in anything a document prints. */
 function documentDetailsChanged(draft: Draft, saved: Draft): boolean {
-  const fields = ["sellerName", "sellerRegistrationNo", "sellerAddress", "sellerContact"] as const
+  const fields = [
+    "sellerName",
+    "sellerRegistrationNo",
+    "sellerAddress",
+    "sellerContact",
+    "paymentTerm",
+    "bankTransferRemarks",
+    "defaultSalesAgent",
+  ] as const
   return (
     fields.some((field) => draft[field].trim() !== saved[field].trim()) ||
     previewTaxRate(draft.taxRatePercent, -1) !== Number(saved.taxRatePercent)

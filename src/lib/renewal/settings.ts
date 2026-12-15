@@ -13,6 +13,8 @@
 import getPool, { type Queryable } from "../db.ts"
 import type { ResultSetHeader, RowDataPacket } from "mysql2/promise"
 
+import { parseScopeFranchiseIds } from "./cycle-scope.ts"
+import { parsePosClosedStatuses } from "./subscription-sync.ts"
 import type { BillingTerm } from "./plan-resolution.ts"
 import type { SettingsPatch } from "./settings-validation.ts"
 
@@ -38,7 +40,20 @@ export type RenewalSettings = {
   maxSessionRetries: number
   receiptPollCeilingSeconds: number
   respondioWhatsappChannelId: string | null
+  /**
+   * Send the term-neutral `_v3` WhatsApp reminders instead of the approved
+   * `_v2` ones (migration 048). Off until Meta approves the `_v3` templates.
+   * While off, an invoice whose agreed price limits it to one term gets the
+   * term-offering reminders by email only (`whatsappReminderSkip`).
+   */
+  whatsappV3TemplatesEnabled: boolean
   bukkuDescriptionFormat: string | null
+  /** The income account every exported line is booked to, by its Bukku code. */
+  bukkuAccountCode: string | null
+  /** The Bukku tax code named on lines that carry tax. */
+  bukkuTaxCode: string | null
+  /** The MyInvois classification code on every line, e.g. 022 (Others). */
+  bukkuClassificationCode: string | null
   /** Letterhead on every renewal document. Null falls back to the environment. */
   sellerName: string | null
   sellerRegistrationNo: string | null
@@ -46,6 +61,26 @@ export type RenewalSettings = {
   sellerAddress: string | null
   /** Newline-separated contact lines. */
   sellerContact: string | null
+  /** The payment term printed in a document's meta block, e.g. NET30. Null prints no row. */
+  paymentTerm: string | null
+  /** Bank transfer details, one printed line per line. Null hides the remarks block. */
+  bankTransferRemarks: string | null
+  /** The sales agent named on every document. A franchise can name its own. */
+  defaultSalesAgent: string | null
+  // Pilot controls (migration 046).
+  /** `YYYY-MM-DD`: the cycle only looks at outlets expiring on or after it. */
+  cycleScopeExpiryFrom: string | null
+  /** Franchise ids or FIDs the cycle is limited to. Empty means all. */
+  cycleScopeFranchiseIds: string[]
+  proformaNumberPrefix: string
+  quotationNumberPrefix: string
+  taxInvoiceNumberPrefix: string
+  /**
+   * POS outlet statuses that mean the outlet has closed for good. The sync
+   * switches such outlets off for renewals. Empty (the default) means POS
+   * status never switches anything off.
+   */
+  posClosedStatuses: string[]
   updatedAt: string | null
 }
 
@@ -68,11 +103,25 @@ export const DEFAULT_RENEWAL_SETTINGS: RenewalSettings = {
   maxSessionRetries: 3,
   receiptPollCeilingSeconds: 90,
   respondioWhatsappChannelId: null,
+  whatsappV3TemplatesEnabled: false,
   bukkuDescriptionFormat: null,
+  bukkuAccountCode: null,
+  bukkuTaxCode: null,
+  bukkuClassificationCode: null,
   sellerName: null,
   sellerRegistrationNo: null,
   sellerAddress: null,
   sellerContact: null,
+  paymentTerm: null,
+  bankTransferRemarks: null,
+  defaultSalesAgent: null,
+  // Pilot controls (migration 046).
+  cycleScopeExpiryFrom: null,
+  cycleScopeFranchiseIds: [],
+  proformaNumberPrefix: "PI",
+  quotationNumberPrefix: "QT",
+  taxInvoiceNumberPrefix: "INV",
+  posClosedStatuses: [],
   updatedAt: null,
 }
 
@@ -90,11 +139,25 @@ type SettingsRow = RowDataPacket & {
   max_session_retries: number
   receipt_poll_ceiling_seconds: number
   respondio_whatsapp_channel_id: string | null
+  whatsapp_v3_templates_enabled: number
   bukku_description_format: string | null
+  bukku_account_code: string | null
+  bukku_tax_code: string | null
+  bukku_classification_code: string | null
   seller_name: string | null
   seller_registration_no: string | null
   seller_address: string | null
   seller_contact: string | null
+  payment_term: string | null
+  bank_transfer_remarks: string | null
+  default_sales_agent: string | null
+  // Pilot controls (migration 046).
+  cycle_scope_expiry_from: string | null
+  cycle_scope_franchise_ids: unknown
+  proforma_number_prefix: string
+  quotation_number_prefix: string
+  tax_invoice_number_prefix: string
+  pos_closed_statuses: unknown
   updated_at: string | null
 }
 
@@ -107,8 +170,13 @@ export async function loadRenewalSettings(
             readiness_window_days, dispatch_enabled,
             send_window_start, send_window_end, session_expiry_minutes,
             max_session_retries, receipt_poll_ceiling_seconds,
-            respondio_whatsapp_channel_id, bukku_description_format,
+            respondio_whatsapp_channel_id, whatsapp_v3_templates_enabled, bukku_description_format,
+            bukku_account_code, bukku_tax_code, bukku_classification_code,
             seller_name, seller_registration_no, seller_address, seller_contact,
+            payment_term, bank_transfer_remarks, default_sales_agent,
+            cycle_scope_expiry_from, cycle_scope_franchise_ids,
+            proforma_number_prefix, quotation_number_prefix, tax_invoice_number_prefix,
+            pos_closed_statuses,
             updated_at
        FROM renewal_settings WHERE id = 1`
   )
@@ -132,11 +200,25 @@ export async function loadRenewalSettings(
     maxSessionRetries: row.max_session_retries,
     receiptPollCeilingSeconds: row.receipt_poll_ceiling_seconds,
     respondioWhatsappChannelId: row.respondio_whatsapp_channel_id,
+    whatsappV3TemplatesEnabled: Number(row.whatsapp_v3_templates_enabled) === 1,
     bukkuDescriptionFormat: row.bukku_description_format,
+    bukkuAccountCode: row.bukku_account_code,
+    bukkuTaxCode: row.bukku_tax_code,
+    bukkuClassificationCode: row.bukku_classification_code,
     sellerName: row.seller_name,
     sellerRegistrationNo: row.seller_registration_no,
     sellerAddress: row.seller_address,
     sellerContact: row.seller_contact,
+    paymentTerm: row.payment_term,
+    bankTransferRemarks: row.bank_transfer_remarks,
+    defaultSalesAgent: row.default_sales_agent,
+    // Pilot controls (migration 046).
+    cycleScopeExpiryFrom: row.cycle_scope_expiry_from ? String(row.cycle_scope_expiry_from).slice(0, 10) : null,
+    cycleScopeFranchiseIds: parseScopeFranchiseIds(row.cycle_scope_franchise_ids),
+    proformaNumberPrefix: row.proforma_number_prefix,
+    quotationNumberPrefix: row.quotation_number_prefix,
+    taxInvoiceNumberPrefix: row.tax_invoice_number_prefix,
+    posClosedStatuses: parsePosClosedStatuses(row.pos_closed_statuses),
     updatedAt: row.updated_at,
   }
 }
@@ -172,11 +254,25 @@ export async function saveRenewalSettings(
     ["maxSessionRetries", "max_session_retries", (value: number) => value],
     ["receiptPollCeilingSeconds", "receipt_poll_ceiling_seconds", (value: number) => value],
     ["respondioWhatsappChannelId", "respondio_whatsapp_channel_id", (value: string | null) => value],
+    ["whatsappV3TemplatesEnabled", "whatsapp_v3_templates_enabled", (value: boolean) => (value ? 1 : 0)],
     ["bukkuDescriptionFormat", "bukku_description_format", (value: string | null) => value],
+    ["bukkuAccountCode", "bukku_account_code", (value: string | null) => value],
+    ["bukkuTaxCode", "bukku_tax_code", (value: string | null) => value],
+    ["bukkuClassificationCode", "bukku_classification_code", (value: string | null) => value],
     ["sellerName", "seller_name", (value: string | null) => value],
     ["sellerRegistrationNo", "seller_registration_no", (value: string | null) => value],
     ["sellerAddress", "seller_address", (value: string | null) => value],
     ["sellerContact", "seller_contact", (value: string | null) => value],
+    ["paymentTerm", "payment_term", (value: string | null) => value],
+    ["bankTransferRemarks", "bank_transfer_remarks", (value: string | null) => value],
+    ["defaultSalesAgent", "default_sales_agent", (value: string | null) => value],
+    // Pilot controls (migration 046).
+    ["cycleScopeExpiryFrom", "cycle_scope_expiry_from", (value: string | null) => value],
+    ["cycleScopeFranchiseIds", "cycle_scope_franchise_ids", (value: string[]) => (value.length ? JSON.stringify(value) : null)],
+    ["proformaNumberPrefix", "proforma_number_prefix", (value: string) => value],
+    ["quotationNumberPrefix", "quotation_number_prefix", (value: string) => value],
+    ["taxInvoiceNumberPrefix", "tax_invoice_number_prefix", (value: string) => value],
+    ["posClosedStatuses", "pos_closed_statuses", (value: string[]) => (value.length ? JSON.stringify(value) : null)],
   ]
 
   for (const [field, column, encode] of columns) {

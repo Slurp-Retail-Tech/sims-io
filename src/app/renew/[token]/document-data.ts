@@ -7,11 +7,14 @@
  */
 
 import {
+  docTypeTitle,
+  documentLabel,
   buildBillTo as contentBillTo,
   buildDocLines as contentDocLines,
   buildDocMeta,
   buildDocTitle as contentDocTitle,
   buildShipTo as contentShipTo,
+  bankRemarkLines,
 } from "@/lib/renewal/document-content"
 import type {
   DocMetaRow,
@@ -26,6 +29,8 @@ export function documentSourceFor(view: PublicInvoice, kind: DocumentKind = "pro
   return {
     kind,
     invoiceNumber: view.invoiceNumber,
+    issuedAs: view.issuedAs,
+    poNumber: view.poNumber,
     taxInvoiceNumber: view.taxInvoiceNumber,
     issueDate: view.issueDate,
     dueDate: view.dueDate,
@@ -33,8 +38,13 @@ export function documentSourceFor(view: PublicInvoice, kind: DocumentKind = "pro
     paidVia: view.paidVia,
     paymentReference: view.paymentReference,
     companyName: view.companyName,
+    franchiseName: view.franchiseName,
+    billTo: view.billTo,
     franchiseId: view.franchiseId,
     paymentEmail: view.paymentEmail,
+    paymentTerm: view.paymentTerm,
+    salesAgent: view.salesAgent,
+    bankTransferRemarks: view.bankTransferRemarks,
     isGrouped: view.isGrouped,
     outletCount: view.outletCount,
     term: view.term,
@@ -66,10 +76,25 @@ export function buildDocLines(view: PublicInvoice): DocumentLineRow[] {
   return contentDocLines(documentSourceFor(view))
 }
 
+/** The bank transfer remarks printed on the document; empty when none are set. */
+export function buildRemarksLines(view: PublicInvoice): string[] {
+  return bankRemarkLines(view.bankTransferRemarks)
+}
+
 export function buildProformaDocMeta(view: PublicInvoice): DocMetaRow[] {
   return buildDocMeta(documentSourceFor(view, "proforma"))
 }
 
 export function buildReceiptDocMeta(view: PublicInvoice): DocMetaRow[] {
   return buildDocMeta(documentSourceFor(view, "receipt"))
+}
+
+/** PROFORMA INVOICE or QUOTATION, as the document is titled. */
+export function buildDocTypeTitle(view: PublicInvoice): string {
+  return docTypeTitle(documentSourceFor(view, "proforma"))
+}
+
+/** `proforma` or `quotation`, for running text on the page. */
+export function documentWord(view: PublicInvoice): string {
+  return documentLabel(view.issuedAs)
 }

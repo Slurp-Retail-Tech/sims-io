@@ -94,7 +94,8 @@ export function PlanCatalogView({ canManage, canApprove }: PlanCatalogViewProps)
       }
       return (
         plan.planCode.toLowerCase().includes(term) ||
-        plan.planName.toLowerCase().includes(term)
+        plan.planName.toLowerCase().includes(term) ||
+        plan.licensePlan.toLowerCase().includes(term)
       )
     })
   }, [plans, search, showInactive])
@@ -264,7 +265,7 @@ export function PlanCatalogView({ canManage, canApprove }: PlanCatalogViewProps)
                   <span className="flex min-w-0 flex-col gap-0.5">
                     <span className="font-medium">{plan.planName}</span>
                     <span className="text-muted-foreground text-xs">
-                      <span className="font-mono">{plan.planCode}</span> · {plan.licensePlan}
+                      <span className="font-mono">{plan.planCode}</span> · Licence {plan.licensePlan.toUpperCase()}
                     </span>
                     <span className="text-muted-foreground text-xs">
                       {plan.assignmentCount} {plan.assignmentCount === 1 ? "assignment" : "assignments"}
@@ -315,6 +316,7 @@ export function PlanCatalogView({ canManage, canApprove }: PlanCatalogViewProps)
         open={dialogOpen}
         onOpenChange={setDialogOpen}
         plan={editing}
+        licenceSuggestions={plans.map((entry) => entry.licensePlan)}
         onSaved={() => {
           showToast(editing ? "Plan updated." : "Plan created.", "success")
           void load()

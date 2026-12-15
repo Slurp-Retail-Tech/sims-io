@@ -191,9 +191,9 @@ export async function listPlans(
     conditions.push("p.is_active = 1")
   }
   if (options.search?.trim()) {
-    conditions.push("(p.plan_code LIKE ? OR p.plan_name LIKE ?)")
+    conditions.push("(p.plan_code LIKE ? OR p.plan_name LIKE ? OR p.license_plan LIKE ?)")
     const like = `%${options.search.trim()}%`
-    values.push(like, like)
+    values.push(like, like, like)
   }
 
   const [rows] = await db.query<PlanRow[]>(
@@ -387,91 +387,108 @@ export async function createAssignment(
   createdByUserId: string,
   thresholdPercent: number
 ): Promise<AssignmentWriteResult> {
-  return withTransaction(async (connection) => {
-    await lockFranchise(connection, input.franchiseId)
+  return withTransaction((connection) =>
+    createAssignmentOn(connection, input, createdByUserId, thresholdPercent)
+  )
+}
 
-    const [planRows] = await connection.query<RowDataPacket[]>(
-      `SELECT price_annually, price_bi_annually FROM subscription_plans
-        WHERE id = ? AND deleted_at IS NULL`,
-      [input.planId]
-    )
-    const planRow = planRows[0] as
-      | { price_annually: string | null; price_bi_annually: string | null }
-      | undefined
+/**
+ * `createAssignment` on a transaction the caller already holds, so a bulk
+ * writer (the renewal book import) can keep one franchise's writes in one
+ * transaction. Same lock, supersede and approval rules.
+ */
+export async function createAssignmentOn(
+  connection: PoolConnection,
+  input: NormalizedAssignmentInput,
+  createdByUserId: string,
+  thresholdPercent: number,
+  /** The renewal book import run creating it (migration 049); null for a person's. */
+  importRunId: string | null = null
+): Promise<AssignmentWriteResult> {
+  await lockFranchise(connection, input.franchiseId)
 
-    const catalogAnnual = parseAmountToMinor(planRow?.price_annually ?? null)
-    const catalogBiAnnual = parseAmountToMinor(planRow?.price_bi_annually ?? null)
+  const [planRows] = await connection.query<RowDataPacket[]>(
+    `SELECT price_annually, price_bi_annually FROM subscription_plans
+      WHERE id = ? AND deleted_at IS NULL`,
+    [input.planId]
+  )
+  const planRow = planRows[0] as
+    | { price_annually: string | null; price_bi_annually: string | null }
+    | undefined
 
-    // Either term exceeding the threshold holds the whole assignment, because
-    // the assignment is what resolves and it resolves as one thing.
-    const needsApproval =
-      requiresOverrideApproval(
-        catalogAnnual,
-        input.overridePriceAnnuallyMinor,
-        thresholdPercent
-      ) ||
-      requiresOverrideApproval(
-        catalogBiAnnual,
-        input.overridePriceBiAnnuallyMinor,
-        thresholdPercent
-      )
+  const catalogAnnual = parseAmountToMinor(planRow?.price_annually ?? null)
+  const catalogBiAnnual = parseAmountToMinor(planRow?.price_bi_annually ?? null)
 
-    const approvalStatus = needsApproval ? "pending" : "not_required"
-
-    // The direction of the term that actually carries an override. Annual
-    // first, since it is the default term.
-    const direction =
-      overrideDirection(catalogAnnual, input.overridePriceAnnuallyMinor) ??
-      overrideDirection(catalogBiAnnual, input.overridePriceBiAnnuallyMinor)
-
-    // NULL-safe equality: `outlet_id <=> NULL` matches the franchise-scope row,
-    // which `= NULL` never would.
-    const [existing] = await connection.query<RowDataPacket[]>(
-      `SELECT id FROM subscription_plan_assignments
-        WHERE franchise_id = ? AND outlet_id <=> ? AND scope = ?
-          AND is_active = 1 AND deleted_at IS NULL
-        FOR UPDATE`,
-      [input.franchiseId, input.outletId, input.scope]
-    )
-
-    const [result] = await connection.query<ResultSetHeader>(
-      `INSERT INTO subscription_plan_assignments
-         (plan_id, scope, franchise_id, outlet_id, override_price_annually,
-          override_price_bi_annually, override_reason, override_direction,
-          default_billing_plan, approval_status, effective_from, is_active,
-          created_by_user_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), 1, ?)`,
-      [
-        input.planId,
-        input.scope,
-        input.franchiseId,
-        input.outletId,
-        toDecimal(input.overridePriceAnnuallyMinor),
-        toDecimal(input.overridePriceBiAnnuallyMinor),
-        input.overrideReason,
-        direction,
-        input.defaultBillingPlan,
-        approvalStatus,
-        createdByUserId,
-      ]
+  // Either term exceeding the threshold holds the whole assignment, because
+  // the assignment is what resolves and it resolves as one thing.
+  const needsApproval =
+    requiresOverrideApproval(
+      catalogAnnual,
+      input.overridePriceAnnuallyMinor,
+      thresholdPercent
+    ) ||
+    requiresOverrideApproval(
+      catalogBiAnnual,
+      input.overridePriceBiAnnuallyMinor,
+      thresholdPercent
     )
 
-    const assignmentId = String(result.insertId)
-    let supersededAssignmentId: string | null = null
+  const approvalStatus = needsApproval ? "pending" : "not_required"
 
-    for (const row of existing as Array<{ id: string }>) {
-      supersededAssignmentId = String(row.id)
-      await connection.query<ResultSetHeader>(
-        `UPDATE subscription_plan_assignments
-            SET is_active = 0, effective_to = CURDATE(),
-                superseded_by_assignment_id = ?
-          WHERE id = ?`,
-        [assignmentId, row.id]
-      )
-    }
+  // The direction of the term that actually carries an override. Annual
+  // first, since it is the default term.
+  const direction =
+    overrideDirection(catalogAnnual, input.overridePriceAnnuallyMinor) ??
+    overrideDirection(catalogBiAnnual, input.overridePriceBiAnnuallyMinor)
 
-    return { assignmentId, approvalStatus, supersededAssignmentId }
-  })
+  // NULL-safe equality: `outlet_id <=> NULL` matches the franchise-scope row,
+  // which `= NULL` never would.
+  const [existing] = await connection.query<RowDataPacket[]>(
+    `SELECT id FROM subscription_plan_assignments
+      WHERE franchise_id = ? AND outlet_id <=> ? AND scope = ?
+        AND is_active = 1 AND deleted_at IS NULL
+      FOR UPDATE`,
+    [input.franchiseId, input.outletId, input.scope]
+  )
+
+  const [result] = await connection.query<ResultSetHeader>(
+    `INSERT INTO subscription_plan_assignments
+       (plan_id, scope, franchise_id, outlet_id, override_price_annually,
+        override_price_bi_annually, override_reason, import_run_id, override_direction,
+        default_billing_plan, approval_status, effective_from, is_active,
+        created_by_user_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), 1, ?)`,
+    [
+      input.planId,
+      input.scope,
+      input.franchiseId,
+      input.outletId,
+      toDecimal(input.overridePriceAnnuallyMinor),
+      toDecimal(input.overridePriceBiAnnuallyMinor),
+      input.overrideReason,
+      importRunId,
+      direction,
+      input.defaultBillingPlan,
+      approvalStatus,
+      createdByUserId,
+    ]
+  )
+
+  const assignmentId = String(result.insertId)
+  let supersededAssignmentId: string | null = null
+
+  for (const row of existing as Array<{ id: string }>) {
+    supersededAssignmentId = String(row.id)
+    await connection.query<ResultSetHeader>(
+      `UPDATE subscription_plan_assignments
+          SET is_active = 0, effective_to = CURDATE(),
+              superseded_by_assignment_id = ?
+        WHERE id = ?`,
+      [assignmentId, row.id]
+    )
+  }
+
+  return { assignmentId, approvalStatus, supersededAssignmentId }
 }
 
 /** End an assignment without replacing it. The outlet falls back a scope. */
@@ -510,6 +527,30 @@ export async function decideAssignmentOverride(
   return result.affectedRows > 0
 }
 
+/**
+ * Approve an assignment the renewal book import made, from the status the
+ * import planned on: `pending`, or `not_required` when the catalog or the
+ * threshold has since moved its price over the threshold, which blocks it at
+ * invoicing until someone approves it. False when the row is no longer
+ * live, no longer the import's, or no longer in that status (someone decided
+ * first); the caller rolls back.
+ */
+export async function approveImportedAssignment(
+  assignmentId: string,
+  fromStatus: "pending" | "not_required",
+  approvedByUserId: string,
+  db: Queryable = getPool()
+): Promise<boolean> {
+  const [result] = await db.query<ResultSetHeader>(
+    `UPDATE subscription_plan_assignments
+        SET approval_status = 'approved', approved_by_user_id = ?, approved_at = NOW(3)
+      WHERE id = ? AND approval_status = ? AND import_run_id IS NOT NULL
+        AND is_active = 1 AND deleted_at IS NULL`,
+    [approvedByUserId, assignmentId, fromStatus]
+  )
+  return result.affectedRows > 0
+}
+
 /** Assignments waiting on someone with the approve key. */
 export async function listPendingOverrides(
   db: Queryable = getPool()
@@ -531,7 +572,7 @@ export async function listPendingOverrides(
  * is harmless — every column has a default and the franchise genuinely does
  * have renewal settings the moment anyone assigns a plan to it.
  */
-async function lockFranchise(
+export async function lockFranchise(
   connection: PoolConnection,
   franchiseId: string
 ): Promise<void> {

@@ -16,7 +16,16 @@ import { Input } from "@/components/ui/input"
 import { cn } from "@/lib/utils"
 
 import { RenewalDocumentCard, RENEWAL_TERMS_LINES } from "./document-card"
-import { buildBillTo, buildDocLines, buildDocTitle, buildProformaDocMeta, buildShipTo } from "./document-data"
+import {
+  buildBillTo,
+  buildDocLines,
+  buildDocTitle,
+  buildDocTypeTitle,
+  buildProformaDocMeta,
+  buildRemarksLines,
+  buildShipTo,
+  documentWord,
+} from "./document-data"
 import { longDate, money, plural, TERM_LABELS } from "./format"
 import { InvalidLink, LoadingCard, PublicShell } from "./public-shell"
 import { fetchPublicInvoice } from "./types"
@@ -158,6 +167,11 @@ export default function RenewalProformaPage() {
   const paymentPending = view.payment.state === "pending"
   const currentQuote = view.termQuotes.find((quote) => quote.term === view.term)
   const canPay = view.payability === "payable"
+  const bankRemarks = buildRemarksLines(view)
+  // While payable the remarks sit under the pay button with the rest of the
+  // payment instructions; the document card carries them only when there is
+  // no button to pay with, so they never appear twice.
+  const cardRemarks = canPay ? [] : bankRemarks
 
   return (
     <PublicShell>
@@ -190,7 +204,7 @@ export default function RenewalProformaPage() {
 
       <RenewalDocumentCard
         seller={view.seller}
-        docTypeTitle="PROFORMA INVOICE"
+        docTypeTitle={buildDocTypeTitle(view)}
         docMeta={buildProformaDocMeta(view)}
         billTo={buildBillTo(view)}
         shipTo={buildShipTo(view)}
@@ -202,6 +216,7 @@ export default function RenewalProformaPage() {
         tax={money(view.totals.taxMinor, view.currencyCode)}
         totalLabel="Total due"
         total={money(view.totals.totalMinor, view.currencyCode)}
+        remarksLines={cardRemarks}
         termsLines={RENEWAL_TERMS_LINES}
       />
 
@@ -291,7 +306,7 @@ export default function RenewalProformaPage() {
             <Button variant="outline" className="h-10" asChild>
               <a href={pdfHref} target="_blank" rel="noreferrer">
                 <Printer className="size-4" />
-                Print proforma
+                Print {documentWord(view)}
               </a>
             </Button>
             <Button className="h-10 flex-1" onClick={() => void pay()} disabled={!canPay || paying}>
@@ -306,6 +321,18 @@ export default function RenewalProformaPage() {
             Payment is handled by CommercePay. Your term is locked while the payment session is open,
             and unlocks again if you cancel or it expires.
           </p>
+          {canPay && bankRemarks.length > 0 ? (
+            <div className="mt-4 rounded-[calc(var(--radius)-2px)] border px-3.5 py-3">
+              <div className="text-muted-foreground text-[11px] tracking-[0.05em] uppercase">
+                Paying by bank transfer
+              </div>
+              {bankRemarks.map((line, index) => (
+                <p key={index} className="mt-1 text-xs break-words text-pretty">
+                  {line}
+                </p>
+              ))}
+            </div>
+          ) : null}
         </CardContent>
       </Card>
     </PublicShell>
