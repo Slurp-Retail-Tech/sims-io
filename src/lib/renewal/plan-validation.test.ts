@@ -99,6 +99,16 @@ test("licences compare ignoring case, spaces and punctuation", () => {
   assert.equal(normalizeLicence("2ndcentral"), "2ndcentral")
   assert.equal(normalizeLicence(" Plus "), normalizeLicence("PLUS"))
   assert.notEqual(normalizeLicence("PLUS"), normalizeLicence("PREMIUM"))
+  // Letters of any script are kept, so two licences that differ only there stay two.
+  assert.notEqual(normalizeLicence("PLUS甲"), normalizeLicence("PLUS乙"))
+  assert.equal(normalizeLicence("ＰＬＵＳ 甲"), normalizeLicence("plus甲"), "full-width letters fold to the same licence")
+  assert.equal(normalizeLicence("Ölmeal"), "ölmeal")
+})
+
+test("a licence in a non-Latin script is valid", () => {
+  const result = validatePlanInput(planInput({ licensePlan: "小吃" }))
+  assert.equal(result.ok, true)
+  if (result.ok) assert.equal(result.value.licensePlan, "小吃")
 })
 
 test("rejects a plan code that would not survive a URL or an export", () => {

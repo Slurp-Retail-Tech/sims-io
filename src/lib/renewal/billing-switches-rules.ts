@@ -43,6 +43,33 @@ export type SwitchEvent = {
   eventType: "outlet_active_changed" | "billing_hold_changed" | "billed_by_changed" | "group_invoice_changed"
   from: Record<string, unknown>
   to: Record<string, unknown>
+  /** Why, when a bulk writer knows (the renewal book's "Status TERMINATED"). Shown in the history. */
+  reason?: string
+}
+
+/** What `renewal_subscription_events.payload_json` holds for a switch event. */
+export type SwitchEventPayload = {
+  from?: Record<string, unknown>
+  to?: Record<string, unknown>
+  source?: string
+  reason?: string
+}
+
+/** The stored payload: before and after, plus the writer and the reason when there are any. */
+export function switchEventPayload(event: SwitchEvent, source?: string): SwitchEventPayload {
+  return {
+    from: event.from,
+    to: event.to,
+    ...(source ? { source } : {}),
+    ...(event.reason ? { reason: event.reason } : {}),
+  }
+}
+
+/** One history line: what changed, why (when recorded), and "(renewal book import)" for the import's. */
+export function switchHistorySummary(eventType: string, payload: SwitchEventPayload): string {
+  const what = describeSwitchEvent(eventType, payload.to ?? {}, payload.from ?? {})
+  const why = typeof payload.reason === "string" && payload.reason.trim() ? ` (${payload.reason.trim()})` : ""
+  return `${what}${why}${payload.source === "renewal_book_import" ? " (renewal book import)" : ""}`
 }
 
 const HOLD_REASON_MAX = 500

@@ -9,6 +9,8 @@
  *   franchise has grouped invoicing switched on
  *   (`renewal_franchise_settings.group_invoice_enabled`, off by default),
  *   and only for outlets on the same term. Otherwise one document per outlet.
+ *   Since 4.50.1 the renewal book import switches it on for a franchise with
+ *   a billed 2nd Central, unless a person switched it off.
  * - Manual renewal: staff choose the outlets; any outlets of one franchise
  *   with the same expiry go on one document, whatever the grouping switch.
  *
@@ -18,6 +20,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import type { ParsedBookRow } from "./book-import-parse.ts"
+import { planBookImport } from "./book-import-plan.ts"
 import { buildDocumentContent } from "./document-content.ts"
 import type { DocumentSource } from "./document-content.ts"
 import { buildInvoiceDraft, groupDueSubscriptions, splitGroupByTerm } from "./invoice-build.ts"
@@ -227,4 +231,79 @@ test("manual renewal: both outlets chosen together make one document, whatever t
   assert.equal(checkSelection([MAIN, { ...SECOND, validUntilDate: "2027-04-01" }], ["501", "502"]).ok, false)
   const sixMonths = priceOutletForTerm({ subscription: SECOND, assignments: ASSIGNMENTS, plans: PLANS, term: "bi_annually", thresholdPercent: 15 })
   assert.deepEqual(sixMonths, { ok: false, reason: "2nd Central has no 6-month price." })
+})
+
+test("the renewal book import switches grouped invoicing on for the franchise, so its next proforma has both lines", () => {
+  const bookRow = (oid: string, licence: string, priceMinor: number, rowNumber: number): ParsedBookRow => ({
+    rowNumber,
+    fid: FRANCHISE,
+    oid,
+    companyName: "Contoh Makan Sdn Bhd",
+    franchiseName: "Contoh Makan",
+    outletName: null,
+    expiryDate: EXPIRY,
+    term: "annually",
+    licence,
+    priceMinor,
+    flags: { reseller: null, activity: { kind: "none" }, hold: { kind: "none" }, saysActive: true },
+    unknownStatus: null,
+    people: [],
+    billing: { legalName: null, registrationNo: null, regNoType: null, oldRegistrationNo: null, tin: null, sstNo: null, street: null, postcode: null, state: null },
+    shipToAddress: null,
+    errors: [],
+    warnings: [],
+  })
+  const snapshot = (subscription: DueSubscription) => ({
+    id: subscription.outletSubscriptionId,
+    franchiseId: FRANCHISE,
+    outletId: subscription.outletId,
+    outletName: subscription.outletName,
+    validUntilDate: EXPIRY,
+    billedBy: "slurp" as const,
+    resellerName: null,
+    billingHold: false,
+    holdReason: null,
+    isActive: true,
+    activitySetBy: null,
+    shipToAddress: null,
+  })
+  const plan = planBookImport(
+    [bookRow("501", "MEAL", 120000, 2), bookRow("502", "2ND CENTRAL", 60000, 3)],
+    {
+      subscriptions: [snapshot(MAIN), snapshot(SECOND)],
+      assignments: [],
+      plans: [MEAL, SECOND_CENTRAL].map((entry) => ({
+        id: entry.id,
+        code: entry.planCode,
+        name: entry.planName,
+        licensePlan: entry.licensePlan,
+        priceAnnuallyMinor: entry.priceAnnuallyMinor,
+        priceBiAnnuallyMinor: entry.priceBiAnnuallyMinor,
+      })),
+      contacts: [],
+      picHolders: [],
+      profiles: [],
+      franchiseAliases: new Map(),
+      ambiguousFids: new Map(),
+      groupInvoice: new Map(),
+    },
+    { thresholdPercent: 15, importDate: "2026-12-15" }
+  )
+  const groupingOn = plan.franchises[0].ops.some((op) => op.kind === "enable_group_invoice")
+  assert.equal(groupingOn, true)
+  // Each outlet priced at its own licence, as the import assigns them.
+  assert.deepEqual(
+    plan.franchises[0].ops.flatMap((op) => (op.kind === "create_assignment" ? [[op.outletId, op.planId]] : [])),
+    [
+      ["501", MEAL.id],
+      ["502", SECOND_CENTRAL.id],
+    ]
+  )
+  // With grouping on, the nightly cycle raises one proforma with two lines.
+  const drafts = cycleDrafts([MAIN, SECOND], groupingOn, [priced(MAIN), priced(SECOND)])
+  assert.equal(drafts.length, 1)
+  assert.deepEqual(
+    buildDocumentContent(documentFor(drafts[0], [MAIN, SECOND])).lines.map((line) => line.description),
+    ["(RN) SLURP! MEAL LICENSE RENEWAL (YEARLY)", "(RN) SLURP! 2ND CENTRAL LICENSE RENEWAL (YEARLY)"]
+  )
 })

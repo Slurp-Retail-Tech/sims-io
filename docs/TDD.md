@@ -2066,9 +2066,11 @@ column held the tier.
   plans at RM 2,000 and RM 2,200); `plan_code` stays the unique key.
 - **Validation** (`plan-validation.ts`). Required, trimmed, 1-40 characters,
   with at least one letter or digit; stored as entered. Licences are compared
-  normalised (`normalizeLicence`: lowercase letters and digits only), so
-  "2ND CENTRAL", "2nd-Central" and "2ndcentral" are one licence. There is no
-  fixed list of tiers anywhere in the code.
+  normalised (`normalizeLicence`: NFKC, lowercased, Unicode letters and
+  digits only, `\p{L}\p{N}`), so "2ND CENTRAL", "2nd-Central" and
+  "2ndcentral" are one licence while "PLUS甲" and "PLUS乙" stay two, and a
+  licence in any script is valid. There is no fixed list of tiers anywhere in
+  the code.
 - **Plan Catalog.** The plan dialog has a "Licence" text field that suggests
   the catalog's existing licences (a `datalist`); the list shows "Licence
   X" under each plan and its search matches licences; the plan page shows it
@@ -2090,8 +2092,18 @@ column held the tier.
     LICENSE RENEWAL`. With grouping off (the default), a different expiry
     date, a different term (the 2ND CENTRAL plan prices only a year), or the
     2nd Central on hold, reseller-billed or blocked in Actions Required, they
-    are separate documents. The renewal book import does not switch grouping
-    on.
+    are separate documents.
+  - Since 4.50.1 the renewal book import switches grouping on for a
+    franchise whose book rows bill a 2nd Central (a licence normalising to
+    "2ndcentral" on an outlet that is on, Slurp-billed and not on hold):
+    `group_invoice_enabled = 1`, the settings row inserted if missing, in the
+    franchise transaction, with a `group_invoice_changed` event (source
+    `renewal_book_import`, reason "The franchise has a 2nd Central"). It never
+    switches grouping off. A franchise whose latest `group_invoice_changed`
+    event switched it off (a person's choice on the Billing switches dialog)
+    is left off and reported under For information; an off row with no such
+    event is the default and is switched on. Once on, a re-import changes
+    nothing.
   - Manual renewal: staff who tick both outlets get one document whatever
     the grouping switch, provided both share the expiry date and price on the
     chosen term.
@@ -2182,6 +2194,31 @@ SIMS wins, and every disagreement is reported on its row.
     franchise price ends only the outlet assignments an earlier import made.
   - Writes go through `createAssignmentOn`, so the usual supersede, lock and
     approval rules apply.
+- **Provenance (4.50.1, migration 049).** Every assignment the import
+  creates records its run in `subscription_plan_assignments.import_run_id`
+  (FK to `renewal_book_imports.id`; NULL for a person's). The planner treats
+  an assignment as the import's own, to supersede, approve or end, only by
+  that column (`isImportedAssignment`); the reason "Imported from renewal
+  book <date>" is a label. No import had been committed before 049, so
+  nothing is backfilled.
+- **Approval at the scope that prices (4.50.1).** The invoice's precedence
+  (`resolvePlanForOutlet`: the outlet's own assignment before the
+  franchise's) is followed. Under a new franchise price the import's own
+  outlet assignments are ended; a person's matching outlet assignment that
+  is pending, rejected or now over the threshold is kept and reported. A
+  matching assignment of the import's own that is pending, or now over the
+  threshold because the catalog or threshold moved (`not_required`), is
+  approved at its own scope (`approve_assignment`, conditional on the status
+  planned and on `import_run_id IS NOT NULL`). A pending franchise
+  assignment is never approved while it also prices billable outlets the
+  book does not price at it; the book's outlet gets its own price instead
+  and the franchise one is reported. A rejected price, the import's or a
+  person's, is a person's decision: kept and reported.
+- **Does the book need the key.** `approvals` lists every price the commit
+  would set or approve over the threshold that is not yet approved; any
+  means the approve-override key is needed. These are exactly writes still to
+  make, so committing the same book again, with nothing changed, writes
+  nothing and needs no key.
 - **Approving imported prices (4.50.0).** Committing approves every imported
   price; nothing the import sets is left `pending`. An override over the
   variance threshold is created and approved in the same transaction
@@ -2192,9 +2229,13 @@ SIMS wins, and every disagreement is reported on its row.
   `approvals` lists the prices over the threshold. A book with any is refused
   (403, `BookImportApprovalError`, rule in `priceApprovalRefusal`) unless the
   committer holds the approve-override key, so the dry run says so and
-  Commit is disabled for them. The per-franchise re-plan checks again, and
-  executing a create that comes back pending without the key rolls that
-  franchise back. The form has no options: no "approve imported prices" box
+  Commit is disabled for them. The refusal is for the whole book: when a
+  franchise re-planned during the commit needs the key the committer lacks,
+  that franchise and every later one are not written, the run is recorded
+  `refused` (migration 049) with the saved franchises' rows and the rest as
+  "Not written", and the response is the same 403 with the rows needing the
+  key and the run id. The run's `approve_prices` and `approvalsOnCommit`
+  count the approvals actually written (committed franchises only). The form has no options: no "approve imported prices" box
   and no approval-key list; the dry-run and commit requests carry the file
   and, on commit, the dry run's SHA-256.
 - **Report summary.** The dry-run and commit reports open with
@@ -2219,7 +2260,8 @@ SIMS wins, and every disagreement is reported on its row.
     `reseller_name`, only from `slurp`. A different reseller name, or a SIMS
     reseller outlet whose Branch names none, is reported.
   - Closed, Switched System, Discontinued, MIA, TERMINATED and Branch PLUS
-    WITHDRAWN (reason e.g. "Status TERMINATED"):
+    WITHDRAWN (reason e.g. "Status TERMINATED", stored in the switch event's
+    payload and shown in the switch history since 4.50.1):
     `is_active = 0` with `activity_set_by = 'staff'` (migration 046), so the
     POS sync does not switch it back on. An outlet staff pinned on
     (`is_active = 1`, `activity_set_by = 'staff'`) is kept on and reported.
@@ -2261,18 +2303,36 @@ SIMS wins, and every disagreement is reported on its row.
   - A manual, Bukku-linked or confirmed profile is never overwritten: only
     its empty fields are filled (`CASE WHEN col IS NULL OR col = ''`), and
     every field where the book differs is reported.
-  - The billing address is compared as words (`address-compare.ts`): case,
-    spacing and punctuation are ignored, and the town (`billing_city`),
-    postcode, state (any usual spelling, e.g. Penang / Pulau Pinang, WP Kuala
-    Lumpur) and "Malaysia" the profile holds in their own fields are dropped
-    from the end of either address. Only a difference left after that is
-    reported. A town the profile does not hold is still a difference.
+  - The billing address is compared as words (`address-compare.ts`):
+    NFKC, lowercased, letters of any script and digits; spacing and
+    punctuation are ignored. The stored street is never trimmed. From the end
+    of the book's address only, the town (`billing_city`), postcode, state
+    (any usual spelling, e.g. Penang / Pulau Pinang, WP Kuala Lumpur) and
+    "Malaysia" the profile holds are taken off, each at most once; the
+    address is the same when the stored street equals the book at any of
+    those steps. "1 Jalan Klang" and "1 Jalan Selangor, Klang 41000
+    Selangor" differ. A town the profile does not hold is still a
+    difference.
   - A blank in the book never clears a stored value. When an FID's rows
     disagree, the profile is skipped and reported.
   - Open documents are refreshed (`refreshOpenDocuments`).
 - **Ship-to.** Shipping Address fills `outlet_subscriptions.ship_to_address`
   (migration 045). It is set when different and never cleared. The POS sync
   never writes it.
+- **Concurrency (4.50.1).**
+  - Outlet changes carry the outlet state the plan saw (`expected`). The
+    executor locks the row and applies a change only while what it depends on
+    is unchanged (`buildOutletUpdate`); a staff edit since (pinned on, put on
+    hold, reseller, ship-to) wins, the change is left out and the row reads
+    "Changed in SIMS during the import, so left as is: …".
+  - Before writing, each franchise locks the catalog plans its writes price
+    from and the threshold row (`SELECT … FOR UPDATE`) and compares them with
+    what the commit checked the book against (`catalogDrift`); any change
+    rolls the franchise back and asks for a fresh dry run.
+  - Approvals and ends check the affected rows; zero (someone decided or
+    ended it first) rolls the franchise back.
+  - Every franchise, including one the preview planned nothing for, is
+    re-read under its lock during commit.
 - **Commit.**
   1. The dry run returns the file's SHA-256. Commit refuses a file that does
      not match it (409).

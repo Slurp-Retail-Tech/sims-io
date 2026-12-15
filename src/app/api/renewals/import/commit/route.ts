@@ -65,7 +65,9 @@ async function handlePost(request: NextRequest): Promise<Response> {
       return errorResponse(error.message, 422)
     }
     if (error instanceof BookImportApprovalError) {
-      return forbidden(error.message)
+      // The whole book is refused: the rows needing the key, and the run when
+      // the commit had started (franchises before the stop stay saved).
+      return NextResponse.json({ error: error.message, rows: error.rows, runId: error.runId }, { status: 403 })
     }
     if (error instanceof BookImportConflictError) {
       return errorResponse(error.message, 409)

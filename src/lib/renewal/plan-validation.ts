@@ -77,13 +77,15 @@ export type AssignmentValidation =
   | { ok: false; errors: FieldError[] }
 
 /**
- * A licence as it is compared: lowercase letters and digits only. "2ND
- * CENTRAL", "2nd-Central" and "2ndcentral" are one licence. The renewal book
- * import matches its Licence Plan cell to plans this way; the value stored
- * and printed is the one entered.
+ * A licence as it is compared: Unicode letters and digits only, NFKC-folded
+ * and lowercased, so "2ND CENTRAL", "2nd-Central" and "2ndcentral" are one
+ * licence while "PLUS甲" and "PLUS乙" stay two. Spaces and punctuation are
+ * dropped; letters of any script are kept. The renewal book import matches
+ * its Licence Plan cell to plans this way; the value stored and printed is
+ * the one entered.
  */
 export function normalizeLicence(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]/g, "")
+  return value.normalize("NFKC").toLowerCase().normalize("NFKC").replace(/[^\p{L}\p{N}]/gu, "")
 }
 
 export function isBillingTerm(value: unknown): value is BillingTerm {

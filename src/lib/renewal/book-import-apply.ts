@@ -12,7 +12,7 @@
 
 import { outletSwitchEvents } from "./billing-switches-rules.ts"
 import type { OutletSwitches, SwitchEvent } from "./billing-switches-rules.ts"
-import type { ProfileFields, SubscriptionFlagChanges } from "./book-import-plan.ts"
+import type { OutletExpectation, ProfileFields, SubscriptionFlagChanges } from "./book-import-plan.ts"
 
 /** Recorded on every audit event the import writes, beside who ran it. */
 export const BOOK_IMPORT_EVENT_SOURCE = "renewal_book_import"
@@ -37,43 +37,76 @@ export type OutletUpdate = {
   /** Null when nothing changes. Values end with the subscription id and franchise key. */
   sql: string | null
   values: unknown[]
+  /**
+   * Changes left out because staff changed what they depend on after the
+   * plan was made, by name ("switch off", "billing hold", ...). The row is
+   * reported; SIMS is kept.
+   */
+  skipped: string[]
 }
 
 /**
  * Apply the import's changes to an outlet as it stands (read under lock).
  * Switching off pins `activity_set_by = 'staff'`: the import acts for the
- * person who ran it.
+ * person who ran it, and the switch event carries the book's reason.
+ *
+ * Each change applies only while the fields it depends on still hold what
+ * the plan saw (`expected`). Staff can change an outlet's switches between
+ * the plan and this lock (the switches page locks the outlet, not the
+ * franchise); their change wins and the change is listed in `skipped`. One
+ * already made the same way (switched off, on hold) is simply not repeated.
  */
 export function buildOutletUpdate(
   current: OutletRowState,
   changes: SubscriptionFlagChanges,
   subscriptionId: string,
-  franchiseKey: string
+  franchiseKey: string,
+  expected: OutletExpectation | null = null
 ): OutletUpdate {
   const next: OutletRowState = { ...current }
-  if (changes.isActive === false) {
-    next.isActive = false
-    next.activitySetBy = "staff"
+  const skipped: string[] = []
+  if (changes.isActive === false && current.isActive) {
+    if (expected && (!expected.isActive || current.activitySetBy !== expected.activitySetBy)) {
+      skipped.push("switch off")
+    } else {
+      next.isActive = false
+      next.activitySetBy = "staff"
+    }
   }
-  if (changes.billingHold === true) {
-    next.billingHold = true
-    next.holdReason = changes.holdReason ?? current.holdReason
+  if (changes.billingHold === true && !current.billingHold) {
+    if (expected && expected.billingHold !== current.billingHold) {
+      skipped.push("billing hold")
+    } else {
+      next.billingHold = true
+      next.holdReason = changes.holdReason ?? current.holdReason
+    }
   }
   if (changes.billedBy === "reseller") {
-    next.billedBy = "reseller"
-    next.resellerName = changes.resellerName ?? current.resellerName
+    if (expected && current.billedBy !== expected.billedBy) {
+      skipped.push("reseller billing")
+    } else {
+      next.billedBy = "reseller"
+      next.resellerName = changes.resellerName ?? current.resellerName
+    }
   }
-  if (changes.shipToAddress !== undefined) {
-    next.shipToAddress = changes.shipToAddress
+  if (changes.shipToAddress !== undefined && changes.shipToAddress !== current.shipToAddress) {
+    if (expected && current.shipToAddress !== expected.shipToAddress) {
+      skipped.push("ship-to address")
+    } else {
+      next.shipToAddress = changes.shipToAddress
+    }
   }
 
-  const events = outletSwitchEvents(current, next)
+  const events = outletSwitchEvents(current, next).map((event) =>
+    event.eventType === "outlet_active_changed" && changes.offReason ? { ...event, reason: changes.offReason } : event
+  )
   if (events.length === 0 && next.shipToAddress === current.shipToAddress) {
-    return { next, events, sql: null, values: [] }
+    return { next, events, sql: null, values: [], skipped }
   }
   return {
     next,
     events,
+    skipped,
     sql: `UPDATE outlet_subscriptions SET ${OUTLET_UPDATE_COLUMNS.map((column) => `${column} = ?`).join(", ")}
            WHERE id = ? AND franchise_id = ? AND deleted_at IS NULL`,
     values: [

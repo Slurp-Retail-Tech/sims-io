@@ -107,6 +107,7 @@ function assignment(overrides: Partial<AssignmentSnapshot> & { id: string }): As
     overrideBiAnnuallyMinor: null,
     approvalStatus: "not_required",
     overrideReason: null,
+    importRunId: null,
     planName: "Essential",
     catalogAnnuallyMinor: 120000,
     catalogBiAnnuallyMinor: 66000,
@@ -124,6 +125,7 @@ function state(overrides: Partial<BookImportState> = {}): BookImportState {
     profiles: [],
     franchiseAliases: new Map(),
     ambiguousFids: new Map(),
+    groupInvoice: new Map(),
     ...overrides,
   }
 }
@@ -153,7 +155,7 @@ test("a single-outlet franchise on the catalog price: franchise plan, new PIC, n
     assert.equal(assignment.scope, "franchise")
     assert.equal(assignment.planId, "11")
     assert.equal(assignment.overrideAnnuallyMinor, null, "the catalog price needs no override")
-    assert.equal(assignment.overrideReason, `${IMPORT_REASON_PREFIX} 2026-12-08`, "marks it as the import's, so a later import may supersede it")
+    assert.equal(assignment.overrideReason, `${IMPORT_REASON_PREFIX} 2026-12-08`, "a label for people; provenance is the run id the executor records")
     assert.equal(assignment.needsApproval, false)
   }
   const contact = ops[1]
@@ -255,6 +257,7 @@ test("the book's price is final: overrides are approved on commit, and earlier i
     overrideAnnuallyMinor: 100000,
     approvalStatus: "pending",
     overrideReason: `${IMPORT_REASON_PREFIX} 2026-12-01`,
+    importRunId: "41",
   })
   const later = planBookImport(rows, state({ subscriptions: [subscription("9001", "1")], assignments: [pending] }), OPTIONS)
   assert.deepEqual(
@@ -266,11 +269,11 @@ test("the book's price is final: overrides are approved on commit, and earlier i
   // A pending price a person set is theirs to decide; one rejected in SIMS is not resubmitted.
   const notOurs = planBookImport(
     rows,
-    state({ subscriptions: [subscription("9001", "1")], assignments: [{ ...pending, overrideReason: "Agreed by sales" }] }),
+    state({ subscriptions: [subscription("9001", "1")], assignments: [{ ...pending, overrideReason: "Agreed by sales", importRunId: null }] }),
     OPTIONS
   )
   assert.equal(notOurs.franchises[0].ops.filter((op) => op.kind.endsWith("assignment")).length, 0)
-  assert.match(notOurs.rows[0].warnings.join(" "), /still waiting for approval/)
+  assert.match(notOurs.rows[0].warnings.join(" "), /was set in SIMS and needs approval/)
   assert.equal(notOurs.approvals.length, 0)
 
   const rejected = planBookImport(
@@ -279,7 +282,7 @@ test("the book's price is final: overrides are approved on commit, and earlier i
     OPTIONS
   )
   assert.equal(rejected.franchises[0].ops.filter((op) => op.kind.endsWith("assignment")).length, 0)
-  assert.match(rejected.rows[0].warnings.join(" "), /rejected in SIMS before/)
+  assert.match(rejected.rows[0].warnings.join(" "), /was rejected in SIMS, so it was kept/)
   assert.deepEqual(
     buildImportSummary(rejected.rows).find((group) => group.key === "info")?.items.map((item) => item.label),
     ["SIMS kept over the book: price rejected in SIMS"]
@@ -288,8 +291,8 @@ test("the book's price is final: overrides are approved on commit, and earlier i
 
 test("an earlier imported assignment is superseded, and an outlet's own imported one ends under a franchise price", () => {
   const imported = `${IMPORT_REASON_PREFIX} 2026-11-01`
-  const franchiseWide = assignment({ id: "601", planId: "12", planName: "Meal", overrideReason: imported })
-  const outletOwn = assignment({ id: "602", scope: "outlet", outletId: "2", overrideAnnuallyMinor: 90000, overrideReason: imported })
+  const franchiseWide = assignment({ id: "601", planId: "12", planName: "Meal", overrideReason: imported, importRunId: "40" })
+  const outletOwn = assignment({ id: "602", scope: "outlet", outletId: "2", overrideAnnuallyMinor: 90000, overrideReason: imported, importRunId: "40" })
   const plan = planBookImport(
     [row({ fid: "9001", oid: "1" }), row({ fid: "9001", oid: "2" })],
     state({ subscriptions: [subscription("9001", "1"), subscription("9001", "2")], assignments: [franchiseWide, outletOwn] }),
@@ -397,8 +400,9 @@ test("a Closed outlet the import switches off plans the same scope as one alread
           scope: created.scope,
           outletId: created.outletId,
           overrideAnnuallyMinor: created.overrideAnnuallyMinor,
-          approvalStatus: created.needsApproval ? "pending" : "not_required",
+          approvalStatus: created.approve ? "approved" : "not_required",
           overrideReason: created.overrideReason,
+          importRunId: "41",
         }),
       ],
     }),
@@ -502,7 +506,7 @@ test("outlet flags only ever go out of billing; the book never switches an outle
   // Branch: to a reseller.
   assert.deepEqual(changes(0), { billedBy: "reseller", resellerName: "CONTOH RESELLER" })
   // Status CLOSED: off.
-  assert.deepEqual(changes(1), { isActive: false })
+  assert.deepEqual(changes(1), { isActive: false, offReason: "Status CLOSED" })
   assert.match(updates[1]?.summary ?? "", /switched off for renewals \(Status CLOSED\)/)
   // Freeze: on hold with the reason.
   assert.deepEqual(changes(2), { billingHold: true, holdReason: `${BOOK_HOLD_PREFIX}Freeze Acc/Temp Closed` })
@@ -545,7 +549,7 @@ test("each Status maps to off, hold or nothing", () => {
       OPTIONS
     )
     const update = plan.franchises[0].ops.find((op) => op.kind === "update_subscription")
-    assert.deepEqual(update?.kind === "update_subscription" && update.changes, { isActive: false }, status)
+    assert.deepEqual(update?.kind === "update_subscription" && update.changes, { isActive: false, offReason: `Status ${status}` }, status)
   }
 })
 
@@ -749,7 +753,7 @@ test("status TERMINATED switches the outlet off like Closed, unless staff pinned
     OPTIONS
   )
   const off = plan.franchises[0].ops.find((op) => op.kind === "update_subscription")
-  assert.deepEqual(off?.kind === "update_subscription" && off.changes, { isActive: false })
+  assert.deepEqual(off?.kind === "update_subscription" && off.changes, { isActive: false, offReason: "Status TERMINATED" })
   assert.equal(off?.summary, "Outlet: switched off for renewals (Status TERMINATED).")
   assert.equal(kinds(plan.franchises[0].ops).includes("create_assignment"), false, "an outlet switched off is not priced")
 

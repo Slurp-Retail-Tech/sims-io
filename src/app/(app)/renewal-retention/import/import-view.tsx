@@ -27,7 +27,8 @@ export type CatalogPlan = {
 function licencesOf(plans: readonly CatalogPlan[]): Array<{ licence: string; plans: CatalogPlan[] }> {
   const byKey = new Map<string, { licence: string; plans: CatalogPlan[] }>()
   for (const plan of plans) {
-    const key = plan.licensePlan.toLowerCase().replace(/[^a-z0-9]/g, "")
+    // The import's comparison (`normalizeLicence`): letters and digits of any script.
+    const key = plan.licensePlan.normalize("NFKC").toLowerCase().normalize("NFKC").replace(/[^\p{L}\p{N}]/gu, "")
     const entry = byKey.get(key) ?? { licence: plan.licensePlan.toUpperCase(), plans: [] }
     entry.plans.push(plan)
     byKey.set(key, entry)
@@ -54,6 +55,11 @@ const RUN_PILL: Record<BookImportRunSummary["status"] | "partial", { label: stri
     help: "Some franchises rolled back and saved nothing. Run the same book again to retry them.",
   },
   failed: { label: "Failed", tone: "red" },
+  refused: {
+    label: "Refused part-way",
+    tone: "amber",
+    help: "A price over the variance threshold appeared while committing and the committer lacks the approve-override key. Franchises before it were saved; nothing after it was written. Ask someone with the key to run the book again.",
+  },
   interrupted: {
     label: "Interrupted",
     tone: "amber",
@@ -117,8 +123,13 @@ export function ImportView({ access, plans }: { access: ImportAccess; plans: Cat
     form.append("file", file as File)
     for (const [key, value] of Object.entries(extra)) form.append(key, value)
     const response = await fetch(path, { method: "POST", body: form })
-    const payload = (await response.json().catch(() => ({}))) as { report?: BookImportCommitReport; error?: string }
-    return { ...payload, ok: response.ok && Boolean(payload.report) }
+    const payload = (await response.json().catch(() => ({}))) as {
+      report?: BookImportCommitReport
+      error?: string
+      rows?: number[]
+    }
+    const rowsNote = payload.rows && payload.rows.length > 0 ? ` Rows: ${payload.rows.join(", ")}.` : ""
+    return { ...payload, error: payload.error ? `${payload.error}${rowsNote}` : undefined, ok: response.ok && Boolean(payload.report) }
   }
 
   async function dryRun() {
@@ -147,6 +158,8 @@ export function ImportView({ access, plans }: { access: ImportAccess; plans: Cat
       const result = await send("/api/renewals/import/commit", { sha256: shown.report.sha256 })
       if (!result.ok || !result.report) {
         setRequestError(result.error ?? "Unable to commit the renewal book.")
+        // A refusal part-way is recorded as a run; show it in Past imports.
+        void loadRuns()
         return
       }
       setShown({ kind: "committed", report: result.report })

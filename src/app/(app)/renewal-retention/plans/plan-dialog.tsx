@@ -37,7 +37,8 @@ function distinctLicences(values: readonly string[]): string[] {
   const seen = new Map<string, string>()
   for (const value of values) {
     const trimmed = value.trim()
-    const key = trimmed.toLowerCase().replace(/[^a-z0-9]/g, "")
+    // The import's comparison (`normalizeLicence`): letters and digits of any script.
+    const key = trimmed.normalize("NFKC").toLowerCase().normalize("NFKC").replace(/[^\p{L}\p{N}]/gu, "")
     if (key && !seen.has(key)) seen.set(key, trimmed)
   }
   return [...seen.values()].sort((left, right) => left.localeCompare(right))

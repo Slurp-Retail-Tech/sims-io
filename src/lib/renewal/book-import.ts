@@ -32,6 +32,10 @@ import type { ParsedBookRow } from "./book-import-parse.ts"
 import {
   NEW_ID_PREFIX,
   WorkingState,
+  applyExecutionSkips,
+  catalogDrift,
+  groupInvoiceSnapshot,
+  plansUsedBy,
   buildFranchiseAliases,
   buildImportSummary,
   planBookImport,
@@ -45,7 +49,10 @@ import type {
   BookImportOptions,
   BookImportState,
   ContactSnapshot,
+  ExecutionSkip,
   FranchisePlan,
+  GroupInvoiceSnapshot,
+  LockedPlanPrice,
   ImportCounts,
   ImportSummaryGroup,
   PicHolder,
@@ -58,11 +65,19 @@ import type {
 import { parseAmountToMinor } from "./money.ts"
 import type { Channel } from "./pic-resolution.ts"
 import type { ApprovalStatus, AssignmentScope, BillingTerm } from "./plan-resolution.ts"
-import { createAssignmentOn, deactivateAssignment, decideAssignmentOverride, listPlans, lockFranchise } from "./plans.ts"
+import {
+  approveImportedAssignment,
+  createAssignmentOn,
+  deactivateAssignment,
+  decideAssignmentOverride,
+  listPlans,
+  lockFranchise,
+} from "./plans.ts"
+import { groupInvoiceEvent } from "./billing-switches-rules.ts"
 import { recordSwitchEvent } from "./billing-switches.ts"
 import { BOOK_IMPORT_EVENT_SOURCE, buildOutletUpdate, buildProfileWrite } from "./book-import-apply.ts"
 import { setContactChannelsOn, setRenewalDesignationOn } from "./renewal-contacts.ts"
-import { loadRenewalSettings } from "./settings.ts"
+import { DEFAULT_RENEWAL_SETTINGS, loadRenewalSettings } from "./settings.ts"
 
 const log = createLogger("renewal:book-import")
 
@@ -76,7 +91,18 @@ export class BookImportInputError extends Error {}
  * lacks the approve-override key. The book's price is final, so the commit is
  * refused rather than leaving those prices pending.
  */
-export class BookImportApprovalError extends Error {}
+export class BookImportApprovalError extends Error {
+  /** Sheet rows of the prices over the threshold. */
+  readonly rows: number[]
+  /** The run recorded as refused, when the commit stopped part-way; null when it never started. */
+  readonly runId: string | null
+
+  constructor(message: string, rows: number[], runId: string | null = null) {
+    super(message)
+    this.rows = rows
+    this.runId = runId
+  }
+}
 /** The commit cannot start: another is running, or the file is not the one previewed. */
 export class BookImportConflictError extends Error {}
 /** A franchise's state changed under the import; its transaction rolls back. */
@@ -106,7 +132,8 @@ export type BookImportCommitReport = BookImportReport & {
   failedFranchises: number
 }
 
-export type BookImportRunStatus = "running" | "completed" | "failed" | "interrupted"
+/** `refused`: stopped because a price needing the approve key appeared mid-commit (migration 049). */
+export type BookImportRunStatus = "running" | "completed" | "failed" | "interrupted" | "refused"
 
 export type BookImportRunSummary = {
   id: string
@@ -194,6 +221,7 @@ export async function loadBookState(db: Queryable, scope: StateScope): Promise<B
   const canonical = (franchiseId: string): string => keyOf.get(franchiseId) ?? franchiseId
 
   const subscriptions: SubscriptionSnapshot[] = []
+  const groupInvoice = new Map<string, GroupInvoiceSnapshot>()
   const assignments: AssignmentSnapshot[] = []
   const profiles: ProfileSnapshot[] = []
   const picHolders: PicHolder[] = []
@@ -226,7 +254,7 @@ export async function loadBookState(db: Queryable, scope: StateScope): Promise<B
     const [assignmentRows] = await db.query<RowDataPacket[]>(
       `SELECT a.id, a.plan_id, a.scope, a.franchise_id, a.outlet_id, a.default_billing_plan,
               a.override_price_annually, a.override_price_bi_annually, a.approval_status, a.override_reason,
-              p.plan_name, p.price_annually, p.price_bi_annually
+              a.import_run_id, p.plan_name, p.price_annually, p.price_bi_annually
          FROM subscription_plan_assignments a
          LEFT JOIN subscription_plans p ON p.id = a.plan_id
         WHERE a.is_active = 1 AND a.deleted_at IS NULL AND a.franchise_id IN (${placeholders(keyList)})`,
@@ -244,6 +272,7 @@ export async function loadBookState(db: Queryable, scope: StateScope): Promise<B
         overrideBiAnnuallyMinor: parseAmountToMinor(row.override_price_bi_annually),
         approvalStatus: row.approval_status as ApprovalStatus,
         overrideReason: row.override_reason ?? null,
+        importRunId: row.import_run_id === null || row.import_run_id === undefined ? null : String(row.import_run_id),
         planName: row.plan_name ?? `Plan ${row.plan_id}`,
         catalogAnnuallyMinor: parseAmountToMinor(row.price_annually),
         catalogBiAnnuallyMinor: parseAmountToMinor(row.price_bi_annually),
@@ -272,6 +301,32 @@ export async function loadBookState(db: Queryable, scope: StateScope): Promise<B
         source: row.source as ProfileSnapshot["source"],
         matchStatus: row.match_status as ProfileSnapshot["matchStatus"],
       })
+    }
+
+    // Grouped invoicing, and whether a person last switched it off (the
+    // switches page records every change as a `group_invoice_changed` event).
+    const [settingRows] = await db.query<RowDataPacket[]>(
+      `SELECT franchise_id, group_invoice_enabled FROM renewal_franchise_settings
+        WHERE franchise_id IN (${placeholders(keyList)})`,
+      keyList
+    )
+    const [groupEventRows] = await db.query<RowDataPacket[]>(
+      `SELECT franchise_id, payload_json FROM renewal_subscription_events
+        WHERE event_type = 'group_invoice_changed' AND franchise_id IN (${placeholders(keyList)})
+        ORDER BY id DESC`,
+      keyList
+    )
+    const latestGroupEvent = new Map<string, unknown>()
+    for (const row of groupEventRows) {
+      const key = canonical(String(row.franchise_id))
+      if (latestGroupEvent.has(key)) continue
+      const payload = parseJson<{ to?: unknown }>(row.payload_json)
+      latestGroupEvent.set(key, payload?.to)
+    }
+    const enabledByKey = new Map<string, boolean>()
+    for (const row of settingRows) enabledByKey.set(canonical(String(row.franchise_id)), Number(row.group_invoice_enabled) === 1)
+    for (const key of new Set([...enabledByKey.keys(), ...latestGroupEvent.keys()])) {
+      groupInvoice.set(key, groupInvoiceSnapshot(enabledByKey.get(key) ?? null, latestGroupEvent.get(key)))
     }
 
     const filedUnder = [...new Set([...keyList, ...franchiseAliases.keys()])]
@@ -303,7 +358,7 @@ export async function loadBookState(db: Queryable, scope: StateScope): Promise<B
     priceBiAnnuallyMinor: plan.priceBiAnnuallyMinor,
   }))
 
-  return { subscriptions, assignments, plans, contacts, picHolders, profiles, franchiseAliases, ambiguousFids }
+  return { subscriptions, assignments, plans, contacts, picHolders, profiles, franchiseAliases, ambiguousFids, groupInvoice }
 }
 
 /** Contacts sharing an email or a phone with the book, the same match `findDuplicateContacts` makes. */
@@ -481,7 +536,7 @@ async function runCommit(
   const plan = planBookImport(prepared.parsed.rows, prepared.state, prepared.options)
   const refusal = priceApprovalRefusal(plan.approvals.length, params)
   if (refusal) {
-    throw new BookImportApprovalError(refusal)
+    throw new BookImportApprovalError(refusal, approvalRows(plan.approvals))
   }
 
   const [inserted] = await getPool().query<ResultSetHeader>(
@@ -490,12 +545,9 @@ async function runCommit(
     [
       params.fileName.slice(0, 255),
       sha256,
-      plan.approvals.length > 0 ? 1 : 0,
-      JSON.stringify({
-        planBy: "licence",
-        pricesFinal: true,
-        approvalsOnCommit: plan.approvals.length,
-      }),
+      // Set from what was actually written when the run finishes.
+      0,
+      JSON.stringify({ planBy: "licence", pricesFinal: true, approvalsOnCommit: 0 }),
       params.userId,
     ]
   )
@@ -515,35 +567,52 @@ async function runCommit(
   try {
     const finalPlans: FranchisePlan[] = []
     const failed = new Map<string, string>()
+    let refused: { message: string; rows: number[] } | null = null
 
     for (const [index, group] of plan.groups.entries()) {
       const planned = plan.franchises[index]
-      if (planned.ops.length === 0) {
+      if (refused) {
+        // The book is refused as a whole from here: nothing after it is written.
+        failed.set(group.franchiseKey, `the commit stopped before this franchise. ${refused.message}`)
         finalPlans.push(planned)
         continue
       }
       try {
+        // Every franchise, including one the preview planned nothing for, is
+        // read again under its lock: SIMS may have changed since.
         const executed = await withTransaction(async (connection) => {
           await lockFranchise(connection, group.franchiseKey)
           const fresh = await loadBookState(connection, scopeOf(group.rows, [group.franchiseKey]))
-          const replanned = planFranchise(group, new WorkingState(fresh), prepared.options)
+          let replanned = planFranchise(group, new WorkingState(fresh), prepared.options)
           // Re-planned on fresh data: a price over the threshold that appeared
-          // since the book was checked still needs the approve key.
+          // since the book was checked still needs the approve key, and then
+          // the whole book is refused from here on.
           const lateRefusal = priceApprovalRefusal(replanned.approvals.length, params)
           if (lateRefusal) {
-            throw new FranchiseConflictError(lateRefusal)
+            throw new LateApprovalRefusal(lateRefusal, approvalRows(replanned.approvals))
           }
-          await executeOps(connection, group.franchiseKey, replanned.ops, {
-            userId: params.userId,
-            thresholdPercent: prepared.options.thresholdPercent,
-            canApprovePrices: params.canApprovePrices,
-          })
+          if (replanned.ops.length > 0) {
+            await checkCatalogUnchanged(connection, replanned.ops, fresh, prepared)
+            const skips = await executeOps(connection, group.franchiseKey, replanned.ops, {
+              userId: params.userId,
+              thresholdPercent: prepared.options.thresholdPercent,
+              canApprovePrices: params.canApprovePrices,
+              runId,
+            })
+            replanned = applyExecutionSkips(replanned, skips)
+          }
           // Inside the transaction: the outcome is recorded exactly when the writes are.
           await recordProgress(connection, summarizeOutcomes(group.rows, new Map(), [replanned]).rows)
           return replanned
         })
         finalPlans.push(executed)
       } catch (error) {
+        if (error instanceof LateApprovalRefusal) {
+          refused = { message: error.message, rows: error.rows }
+          failed.set(group.franchiseKey, error.message)
+          finalPlans.push(planned)
+          continue
+        }
         const message =
           error instanceof FranchiseConflictError
             ? error.message
@@ -561,13 +630,32 @@ async function runCommit(
     }
 
     const summary = summarizeOutcomes(prepared.parsed.rows, plan.rejected, finalPlans, failed, plan.rejectedNotes)
+    // What was actually approved: only franchises whose transaction committed.
     const approvals = finalPlans.filter((entry) => !failed.has(entry.franchiseKey)).flatMap((entry) => entry.approvals)
+    const record = commitRunRecord(finalPlans, failed, refused !== null)
     await getPool().query<ResultSetHeader>(
       `UPDATE renewal_book_imports
-          SET status = 'completed', counts_json = ?, rows_json = ?, finished_at = NOW(3)
+          SET status = ?, approve_prices = ?, options_json = ?, counts_json = ?, rows_json = ?,
+              error_message = ?, finished_at = NOW(3)
         WHERE id = ?`,
-      [JSON.stringify(summary.counts), JSON.stringify(summary.rows), runId]
+      [
+        record.status,
+        record.approvePrices ? 1 : 0,
+        JSON.stringify({ planBy: "licence", pricesFinal: true, approvalsOnCommit: record.approvalsWritten }),
+        JSON.stringify(summary.counts),
+        JSON.stringify(summary.rows),
+        refused ? refused.message.slice(0, 2000) : null,
+        runId,
+      ]
     )
+    if (refused) {
+      log.info("Renewal book import refused part-way", { runId, ...summary.counts })
+      throw new BookImportApprovalError(
+        `${refused.message} The commit stopped there: franchises before it were saved, nothing after it was written. See this import under Past imports.`,
+        refused.rows,
+        runId
+      )
+    }
     log.info("Renewal book import committed", { runId, ...summary.counts })
 
     return {
@@ -584,6 +672,9 @@ async function runCommit(
       failedFranchises: failed.size,
     }
   } catch (error) {
+    if (error instanceof BookImportApprovalError) {
+      throw error
+    }
     await getPool()
       .query(`UPDATE renewal_book_imports SET status = 'failed', error_message = ?, finished_at = NOW(3) WHERE id = ?`, [
         error instanceof Error ? error.message.slice(0, 2000) : "Unknown error",
@@ -594,18 +685,103 @@ async function runCommit(
   }
 }
 
+/** A franchise re-planned during commit needs the approve key the committer lacks. Stops the book. */
+class LateApprovalRefusal extends Error {
+  readonly rows: number[]
+
+  constructor(message: string, rows: number[]) {
+    super(message)
+    this.rows = rows
+  }
+}
+
+/**
+ * How a finished commit is recorded: `refused` when it stopped for want of
+ * the approve key, else `completed`; and the approvals actually written,
+ * counted from franchises whose transaction committed only.
+ */
+export function commitRunRecord(
+  finalPlans: readonly FranchisePlan[],
+  failed: ReadonlyMap<string, string>,
+  refused: boolean
+): { status: "completed" | "refused"; approvePrices: boolean; approvalsWritten: number } {
+  const approvalsWritten = finalPlans
+    .filter((entry) => !failed.has(entry.franchiseKey))
+    .flatMap((entry) => entry.ops)
+    .filter((op) => (op.kind === "create_assignment" && op.approve) || op.kind === "approve_assignment").length
+  return { status: refused ? "refused" : "completed", approvePrices: approvalsWritten > 0, approvalsWritten }
+}
+
+function approvalRows(approvals: readonly ApprovalItem[]): number[] {
+  return [...new Set(approvals.flatMap((approval) => approval.rows))].sort((left, right) => left - right)
+}
+
+/**
+ * Lock the catalog plans this franchise's writes price from, and the
+ * variance threshold, and compare them with what the commit checked the book
+ * against. A change rolls the franchise back, so no price is set or approved
+ * on a catalog nobody saw. The locks hold until the franchise commits, so a
+ * catalog or settings edit waits for it.
+ */
+export async function checkCatalogUnchanged(
+  connection: PoolConnection,
+  ops: readonly PlannedOp[],
+  fresh: BookImportState,
+  prepared: Pick<Prepared, "state" | "options">
+): Promise<void> {
+  const planIds = plansUsedBy(ops, fresh.assignments)
+  if (planIds.length === 0) return
+  const [planRows] = await connection.query<RowDataPacket[]>(
+    `SELECT id, price_annually, price_bi_annually, is_active, deleted_at FROM subscription_plans
+      WHERE id IN (${placeholders(planIds)}) FOR UPDATE`,
+    planIds
+  )
+  const locked: LockedPlanPrice[] = planRows.map((row) => ({
+    id: String(row.id),
+    priceAnnuallyMinor: parseAmountToMinor(row.price_annually),
+    priceBiAnnuallyMinor: parseAmountToMinor(row.price_bi_annually),
+    isLive: Number(row.is_active) === 1 && row.deleted_at === null,
+  }))
+  const [settingRows] = await connection.query<RowDataPacket[]>(
+    `SELECT override_variance_threshold_pct FROM renewal_settings WHERE id = 1 FOR UPDATE`
+  )
+  const lockedThreshold =
+    settingRows[0] === undefined ? DEFAULT_RENEWAL_SETTINGS.overrideVarianceThresholdPct : Number(settingRows[0].override_variance_threshold_pct)
+  const drift = catalogDrift(planIds, prepared.state.plans, locked, prepared.options.thresholdPercent, lockedThreshold)
+  if (drift) {
+    throw new FranchiseConflictError(drift)
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Executing a franchise's operations
 // ---------------------------------------------------------------------------
 
-type ExecutionContext = { userId: string; thresholdPercent: number; canApprovePrices: boolean }
+export type ExecutionContext = {
+  userId: string
+  thresholdPercent: number
+  canApprovePrices: boolean
+  /** Recorded on every assignment the import creates (`import_run_id`). */
+  runId: string
+}
 
-async function executeOps(
+const NEEDS_KEY =
+  "An imported price needs approval and you do not hold the Plan Catalog approve-override key. Ask someone who holds it to commit."
+
+/**
+ * Execute a franchise's planned writes on its transaction. Any write whose
+ * precondition no longer holds (an approval someone decided first, an
+ * assignment already ended) throws `FranchiseConflictError`, rolling the
+ * franchise back. Outlet changes staff made since the plan are kept: those
+ * writes are left out and returned, so the rows can say so.
+ */
+export async function executeOps(
   connection: PoolConnection,
   franchiseKey: string,
   ops: readonly PlannedOp[],
   context: ExecutionContext
-): Promise<void> {
+): Promise<ExecutionSkip[]> {
+  const skips: ExecutionSkip[] = []
   const created = new Map<string, string>()
   const real = (id: string): string => {
     if (!id.startsWith(NEW_ID_PREFIX)) return id
@@ -614,7 +790,7 @@ async function executeOps(
     return resolved
   }
 
-  for (const op of ops) {
+  for (const [opIndex, op] of ops.entries()) {
     switch (op.kind) {
       case "update_subscription": {
         // Read under lock and re-applied, so the audit events record what
@@ -640,8 +816,12 @@ async function executeOps(
           },
           op.changes,
           op.subscriptionId,
-          franchiseKey
+          franchiseKey,
+          op.expected
         )
+        if (update.skipped.length > 0) {
+          skips.push({ opIndex, rows: op.rows, skipped: update.skipped })
+        }
         if (update.sql) {
           await connection.query<ResultSetHeader>(update.sql, update.values)
         }
@@ -664,30 +844,89 @@ async function executeOps(
             defaultBillingPlan: op.term,
           },
           context.userId,
-          context.thresholdPercent
+          context.thresholdPercent,
+          context.runId
         )
+        // The catalog and threshold are locked and checked, so the write's
+        // own approval rule agrees with the plan's; if not, stop.
+        if ((result.approvalStatus === "pending") !== op.needsApproval) {
+          throw new FranchiseConflictError(
+            "An imported price's approval rule changed while the import ran, so nothing of this franchise was saved. Run the dry run again, then commit."
+          )
+        }
         // The book's price is final: nothing the import sets is left pending.
         if (result.approvalStatus === "pending") {
           if (!context.canApprovePrices) {
-            throw new FranchiseConflictError(
-              "An imported price needs approval and you do not hold the Plan Catalog approve-override key. Ask someone who holds it to commit."
-            )
+            throw new FranchiseConflictError(NEEDS_KEY)
           }
-          await decideAssignmentOverride(result.assignmentId, "approved", context.userId, connection)
+          const approved = await decideAssignmentOverride(result.assignmentId, "approved", context.userId, connection)
+          if (!approved) {
+            throw new FranchiseConflictError("An imported price could not be approved while the import ran. Re-run the import.")
+          }
         }
         break
       }
-      case "deactivate_assignment":
-        await deactivateAssignment(op.assignmentId, connection)
-        break
-      case "approve_assignment":
-        if (!context.canApprovePrices) {
+      case "deactivate_assignment": {
+        const ended = await deactivateAssignment(op.assignmentId, connection)
+        if (!ended) {
           throw new FranchiseConflictError(
-            "An imported price waiting for approval needs the Plan Catalog approve-override key. Ask someone who holds it to commit."
+            "An earlier imported price was changed or ended by someone else while the import ran, so nothing of this franchise was saved. Re-run the import."
           )
         }
-        await decideAssignmentOverride(op.assignmentId, "approved", context.userId, connection)
         break
+      }
+      case "approve_assignment": {
+        if (op.needsKey && !context.canApprovePrices) {
+          throw new FranchiseConflictError(NEEDS_KEY)
+        }
+        const approved = await approveImportedAssignment(op.assignmentId, op.fromStatus, context.userId, connection)
+        if (!approved) {
+          throw new FranchiseConflictError(
+            "An imported price was approved, rejected or ended by someone else while the import ran, so nothing of this franchise was saved. Re-run the import."
+          )
+        }
+        break
+      }
+      case "enable_group_invoice": {
+        await connection.query<ResultSetHeader>(
+          `INSERT INTO renewal_franchise_settings (franchise_id) VALUES (?)
+           ON DUPLICATE KEY UPDATE franchise_id = VALUES(franchise_id)`,
+          [franchiseKey]
+        )
+        const [settingRows] = await connection.query<RowDataPacket[]>(
+          `SELECT group_invoice_enabled FROM renewal_franchise_settings WHERE franchise_id = ? FOR UPDATE`,
+          [franchiseKey]
+        )
+        if (Number(settingRows[0]?.group_invoice_enabled) === 1) break
+        // A person who switched it off since the plan was made keeps that choice.
+        const [eventRows] = await connection.query<RowDataPacket[]>(
+          `SELECT payload_json FROM renewal_subscription_events
+            WHERE event_type = 'group_invoice_changed' AND franchise_id = ?
+            ORDER BY id DESC LIMIT 1`,
+          [franchiseKey]
+        )
+        const latest = parseJson<{ to?: unknown }>(eventRows[0]?.payload_json)
+        if (groupInvoiceSnapshot(false, latest?.to).switchedOffByStaff) {
+          skips.push({ opIndex, rows: op.rows, skipped: ["grouped invoicing (switched off in SIMS)"] })
+          break
+        }
+        await connection.query<ResultSetHeader>(
+          `UPDATE renewal_franchise_settings SET group_invoice_enabled = 1, updated_by_user_id = ? WHERE franchise_id = ?`,
+          [context.userId, franchiseKey]
+        )
+        const event = groupInvoiceEvent(false, true)
+        if (event) {
+          await recordSwitchEvent(
+            connection,
+            franchiseKey,
+            null,
+            { ...event, reason: "The franchise has a 2nd Central" },
+            context.userId,
+            BOOK_IMPORT_EVENT_SOURCE
+          )
+        }
+        break
+      }
       case "create_contact": {
         // The existing duplicate check, inside this transaction, as every
         // other way of adding a contact runs it.
@@ -756,6 +995,7 @@ async function executeOps(
         break
     }
   }
+  return skips
 }
 
 async function insertPhones(

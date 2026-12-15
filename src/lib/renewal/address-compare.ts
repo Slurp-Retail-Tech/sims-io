@@ -43,11 +43,15 @@ const STATE_SPELLINGS: ReadonlyArray<readonly string[]> = [
   ["putrajaya", "wp putrajaya", "w p putrajaya"],
 ]
 
-/** Lowercase letters and digits, split into words; punctuation and spacing are not part of an address. */
+/**
+ * Letters (any script) and digits, NFKC-folded and lowercased, split into
+ * words; punctuation and spacing are not part of an address.
+ */
 export function addressWords(value: string | null | undefined): string[] {
   return (value ?? "")
+    .normalize("NFKC")
     .toLowerCase()
-    .split(/[^a-z0-9]+/)
+    .split(/[^\p{L}\p{N}]+/u)
     .filter(Boolean)
 }
 
@@ -65,44 +69,50 @@ function endsWith(words: readonly string[], tail: readonly string[]): boolean {
 }
 
 /**
- * The words with every trailing town, postcode, state and "malaysia" the
- * stored address holds removed, in whatever order they come.
+ * The book's words, then the same with its trailing locality suffix taken
+ * off one part at a time: each of the profile's town, postcode, state (any
+ * spelling) and "malaysia" at most once, and only from the very end, in
+ * whatever order they come. Every step is a candidate street.
  */
-function withoutLocalityTail(words: readonly string[], tails: ReadonlyArray<readonly string[]>): string[] {
-  const result = [...words]
-  let stripped = true
-  while (stripped) {
-    stripped = false
-    // Longest first, so "wp kuala lumpur" goes as a whole rather than leaving "wp".
-    for (const tail of tails) {
-      if (result.length > tail.length && endsWith(result, tail)) {
-        result.splice(result.length - tail.length, tail.length)
-        stripped = true
-        break
+function bookStreetCandidates(words: readonly string[], parts: ReadonlyArray<ReadonlyArray<readonly string[]>>): string[] {
+  const candidates = [words.join(" ")]
+  const remaining = [...words]
+  const unused = parts.map((spellings) => [...spellings].sort((left, right) => right.length - left.length))
+  for (;;) {
+    let taken = -1
+    let length = 0
+    for (const [index, spellings] of unused.entries()) {
+      const match = spellings.find((spelling) => remaining.length > spelling.length && endsWith(remaining, spelling))
+      if (match && match.length > length) {
+        taken = index
+        length = match.length
       }
     }
+    if (taken < 0) return candidates
+    remaining.splice(remaining.length - length, length)
+    unused.splice(taken, 1)
+    candidates.push(remaining.join(" "))
   }
-  return result
 }
 
 /**
  * True when `bookAddress` says the same as the stored address, ignoring case,
  * spacing, punctuation, and the town, postcode and state the book appends to
  * the street while the profile holds them in their own fields.
+ *
+ * The stored street is never trimmed: only the book's end is, and each
+ * locality part only once. "1 Jalan Klang" (town Klang, state Selangor) and
+ * "1 Jalan Selangor, Klang 41000 Selangor" therefore differ: once the
+ * book's Selangor, 41000 and Klang are taken off, "1 Jalan Selangor" is left.
  */
 export function sameBillingAddress(stored: StoredAddress, bookAddress: string | null): boolean {
-  const book = addressWords(bookAddress)
-  const street = addressWords(stored.street)
-  if (book.join(" ") === street.join(" ")) return true
-
-  const tails: string[][] = [["malaysia"]]
+  const street = addressWords(stored.street).join(" ")
+  const parts: string[][][] = [[["malaysia"]]]
   const postcode = addressWords(stored.postcode)
-  if (postcode.length > 0) tails.push(postcode)
+  if (postcode.length > 0) parts.push([postcode])
   const city = addressWords(stored.city)
-  if (city.length > 0) tails.push(city)
-  tails.push(...spellingsOf(stored.state))
-  tails.sort((left, right) => right.length - left.length)
-
-  const bookStreet = withoutLocalityTail(book, tails).join(" ")
-  return bookStreet === street.join(" ") || bookStreet === withoutLocalityTail(street, tails).join(" ")
+  if (city.length > 0) parts.push([city])
+  const state = spellingsOf(stored.state)
+  if (state.length > 0) parts.push(state)
+  return bookStreetCandidates(addressWords(bookAddress), parts).includes(street)
 }

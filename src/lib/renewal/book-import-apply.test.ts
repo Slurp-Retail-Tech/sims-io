@@ -201,3 +201,28 @@ test("every builder statement passes one value per placeholder (the SQL guard ca
     }
   }
 })
+
+test("import provenance and the refused status exist in the migrations (049)", () => {
+  assertColumnsExist("subscription_plan_assignments", ["import_run_id", "override_reason"])
+  const migration = readFileSync(join(MIGRATIONS, "049_renewal_plan_licence_text.sql"), "utf8")
+  assert.match(migration, /FOREIGN KEY \(import_run_id\) REFERENCES renewal_book_imports\(id\)/)
+  assert.match(migration, /ENUM\('running','completed','failed','refused'\)/)
+})
+
+test("each outlet change applies only while what it depends on is as planned; the off event carries the reason", () => {
+  const expected = { isActive: true, activitySetBy: "pos" as const, billingHold: false, billedBy: "slurp" as const, shipToAddress: null }
+  const off = buildOutletUpdate(CURRENT, { isActive: false, offReason: "Status TERMINATED" }, "77", "9001", expected)
+  assert.deepEqual(off.skipped, [])
+  assert.equal(off.events[0]?.reason, "Status TERMINATED")
+
+  const pinned = buildOutletUpdate({ ...CURRENT, activitySetBy: "staff" }, { isActive: false }, "77", "9001", expected)
+  assert.deepEqual(pinned.skipped, ["switch off"])
+  assert.equal(pinned.sql, null)
+
+  const reseller = buildOutletUpdate({ ...CURRENT, billedBy: "reseller", resellerName: "Other" }, { billedBy: "reseller", resellerName: "CONTOH" }, "77", "9001", expected)
+  assert.deepEqual(reseller.skipped, ["reseller billing"])
+
+  // Already as the book says (switched off, on hold): nothing to repeat, nothing to report.
+  const alreadyOff = buildOutletUpdate({ ...CURRENT, isActive: false, activitySetBy: "staff" }, { isActive: false }, "77", "9001", expected)
+  assert.deepEqual([alreadyOff.skipped, alreadyOff.sql], [[], null])
+})
