@@ -1407,10 +1407,28 @@ function planPricing(
     (!franchiseCurrent || isImportedAssignment(franchiseCurrent) || matchesPrice(franchiseCurrent, first))
 
   if (franchiseScope && first) {
-    const rowNumbers = billable.map((row) => row.rowNumber)
+    // Outlets whose own assignment decides their invoice whatever the
+    // franchise price does: one rejected in SIMS (the import's or a
+    // person's), or a person's own. Only the other rows can rely on the
+    // franchise price, so only they are planned against it; with none, no
+    // franchise price is written or approved at all (and none is counted or
+    // put before the approve-key check).
+    const keepOwn = new Set(
+      billable
+        .filter((row) => {
+          const own = work.assignmentAt(franchiseKey, "outlet", row.oid)
+          return Boolean(own && (own.approvalStatus === "rejected" || !isImportedAssignment(own)))
+        })
+        .map((row) => row.rowNumber)
+    )
+    const relying = billable.filter((row) => !keepOwn.has(row.rowNumber)).map((row) => row.rowNumber)
     const opsBefore = collector.ops.length
-    planAssignment(franchiseKey, "franchise", null, first, franchiseCurrent, rowNumbers, work, options, collector)
+    const approvalsBefore = collector.approvals.length
+    if (relying.length > 0) {
+      planAssignment(franchiseKey, "franchise", null, first, franchiseCurrent, relying, work, options, collector)
+    }
     const franchiseOps = collector.ops.slice(opsBefore)
+    const franchiseApprovals = collector.approvals.slice(approvalsBefore)
 
     // What an outlet falls back to if its own assignment ends: the franchise
     // assignment as it stands after this commit's writes and approvals. Only
@@ -1492,6 +1510,7 @@ function planPricing(
       }
     }
     unclaimRows(franchiseOps, ownPriced, offBook, collector)
+    dropUnclaimed(franchiseOps, franchiseApprovals, collector)
     return
   }
 
@@ -1529,6 +1548,22 @@ function planPricing(
     }
     planAssignment(franchiseKey, "outlet", row.oid, price, null, rowNumbers, work, options, collector)
   }
+}
+
+/**
+ * A franchise price no row resolves to is not written, approved or
+ * counted: an operation and its approval exist only with the rows that rely
+ * on them. Planning only the relying rows against it makes this the rare
+ * case (every relying outlet ended up keeping a price of its own); it is
+ * still removed here so the review and approval trail never holds a write
+ * attributed to no row.
+ */
+function dropUnclaimed(franchiseOps: readonly PlannedOp[], franchiseApprovals: readonly ApprovalItem[], collector: Collector): void {
+  if (franchiseOps.length === 0 || franchiseOps.some((op) => op.rows.length > 0)) return
+  const ops = new Set(franchiseOps)
+  const approvals = new Set(franchiseApprovals)
+  collector.ops = collector.ops.filter((op) => !ops.has(op))
+  collector.approvals = collector.approvals.filter((approval) => !approvals.has(approval))
 }
 
 /**

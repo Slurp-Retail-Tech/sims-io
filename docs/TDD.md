@@ -2210,7 +2210,11 @@ SIMS wins, and every disagreement is reported on its row.
   one at another price is replaced at the outlet, and the row says the
   franchise price is pending or rejected in SIMS. A rejected outlet price
   that still decides the invoice is reported, and the franchise change and
-  agreed price are not claimed for that row; a person's matching outlet assignment that
+  agreed price are not claimed for that row. The franchise price is planned
+  only for rows that can rely on it (not those kept on a rejected or a
+  person's own price); with none, no franchise price is written, approved,
+  counted or put before the approve-key check, and a franchise operation and
+  its approval always carry exactly the rows that resolve to it (4.50.3); a person's matching outlet assignment that
   is pending, rejected or now over the threshold is kept and reported. A
   matching assignment of the import's own that is pending, or now over the
   threshold because the catalog or threshold moved (`not_required`), is

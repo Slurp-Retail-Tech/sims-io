@@ -145,6 +145,42 @@ test("item 1: a rejected imported outlet price at another price is reported as s
   assert.ok(summary.find((group) => group.key === "info")?.items.some((item) => item.label === "SIMS kept over the book: price rejected in SIMS"))
 })
 
+test("round 3: with every outlet keeping its own rejected price, no franchise price is written, approved or counted", () => {
+  const rejected = assignment({ id: "505", scope: "outlet", outletId: "1", overrideAnnuallyMinor: 90000, approvalStatus: "rejected", importRunId: "40" })
+  const plan = planBookImport([row({ fid: "9001", oid: "1" })], state({ assignments: [rejected] }), OPTIONS)
+  assert.deepEqual(pricingOps(plan), [], "no franchise create_assignment for nobody")
+  assert.deepEqual(plan.approvals, [], "nothing for the approve-key check")
+  assert.equal(plan.counts.assignmentsCreated, 0)
+  assert.equal(plan.counts.assignmentsApproved, 0)
+  assert.equal(plan.rows[0].status, "unchanged")
+})
+
+test("round 3: a franchise price one outlet relies on carries exactly that row, in its op and its approval", () => {
+  const rejected = assignment({ id: "506", scope: "outlet", outletId: "1", overrideAnnuallyMinor: 90000, approvalStatus: "rejected", importRunId: "40" })
+  const keeps = row({ fid: "9001", oid: "1" })
+  const relies = row({ fid: "9001", oid: "2" })
+  const plan = planBookImport([keeps, relies], state({ subscriptions: [subscription("1"), subscription("2")], assignments: [rejected] }), OPTIONS)
+  const ops = pricingOps(plan)
+  assert.equal(ops.length, 1)
+  const [created] = ops
+  assert.deepEqual(
+    created.kind === "create_assignment" && [created.scope, created.overrideAnnuallyMinor, created.approve, created.rows],
+    ["franchise", 100000, true, [relies.rowNumber]]
+  )
+  assert.equal(plan.approvals.length, 1)
+  assert.deepEqual(
+    [plan.approvals[0].outletId, plan.approvals[0].agreedMinor, plan.approvals[0].rows],
+    [null, 100000, [relies.rowNumber]]
+  )
+  assert.equal(plan.counts.assignmentsCreated, 1)
+  assert.equal(plan.counts.assignmentsApproved, 1)
+  assert.deepEqual(
+    plan.rows.map((outcome) => outcome.status),
+    ["unchanged", "create"]
+  )
+  assert.match(plan.rows[0].warnings.join(" "), /rejected in SIMS and still decides its invoice/)
+})
+
 // --- Item 2: the replacement's catalog price is locked --------------------------
 
 test("item 2: ending an outlet price locks and checks the franchise plan it falls back to", async () => {
