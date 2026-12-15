@@ -15,8 +15,8 @@
 import { parseAmountToMinor } from "./money.ts"
 import type { AssignmentScope, BillingTerm } from "./plan-resolution.ts"
 
-export const LICENSE_PLANS = ["essential", "meal", "premium", "feast"] as const
-export type LicensePlan = (typeof LICENSE_PLANS)[number]
+/** The column is VARCHAR(40) (migration 049). */
+export const MAX_LICENCE_LENGTH = 40
 
 export const BILLING_TERMS = ["annually", "bi_annually"] as const
 
@@ -38,7 +38,8 @@ export type PlanInput = {
 export type NormalizedPlanInput = {
   planCode: string
   planName: string
-  licensePlan: LicensePlan
+  /** The plan's Licence as entered, trimmed: e.g. "PREMIUM", "2ND CENTRAL". */
+  licensePlan: string
   priceAnnuallyMinor: number | null
   priceBiAnnuallyMinor: number | null
   description: string | null
@@ -75,10 +76,14 @@ export type AssignmentValidation =
   | { ok: true; value: NormalizedAssignmentInput }
   | { ok: false; errors: FieldError[] }
 
-export function isLicensePlan(value: unknown): value is LicensePlan {
-  return (
-    typeof value === "string" && (LICENSE_PLANS as readonly string[]).includes(value)
-  )
+/**
+ * A licence as it is compared: lowercase letters and digits only. "2ND
+ * CENTRAL", "2nd-Central" and "2ndcentral" are one licence. The renewal book
+ * import matches its Licence Plan cell to plans this way; the value stored
+ * and printed is the one entered.
+ */
+export function normalizeLicence(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, "")
 }
 
 export function isBillingTerm(value: unknown): value is BillingTerm {
@@ -121,10 +126,21 @@ export function validatePlanInput(input: PlanInput): PlanValidation {
     errors.push({ field: "planName", message: "Plan name must be 255 characters or fewer." })
   }
 
-  if (!isLicensePlan(input.licensePlan)) {
+  // A plan's Licence is free text: the name the renewal book uses for it and
+  // the word printed on its documents. Any licence can be added here without
+  // a code change; several plans may share one.
+  const licensePlan = cleanString(input.licensePlan)
+  if (!licensePlan) {
+    errors.push({ field: "licensePlan", message: "Licence is required." })
+  } else if (licensePlan.length > MAX_LICENCE_LENGTH) {
     errors.push({
       field: "licensePlan",
-      message: `Licence tier must be one of: ${LICENSE_PLANS.join(", ")}.`,
+      message: `Licence must be ${MAX_LICENCE_LENGTH} characters or fewer.`,
+    })
+  } else if (!normalizeLicence(licensePlan)) {
+    errors.push({
+      field: "licensePlan",
+      message: "Licence must contain a letter or a number.",
     })
   }
 
@@ -159,7 +175,7 @@ export function validatePlanInput(input: PlanInput): PlanValidation {
     value: {
       planCode: planCode as string,
       planName: planName as string,
-      licensePlan: input.licensePlan as LicensePlan,
+      licensePlan,
       priceAnnuallyMinor: annual,
       priceBiAnnuallyMinor: biAnnual,
       description: description || null,

@@ -4,15 +4,12 @@ import * as React from "react"
 
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useToast } from "@/components/toast-provider"
 import type { BookImportCommitReport, BookImportReport, BookImportRunDetail, BookImportRunSummary } from "@/lib/renewal/book-import"
 import type { ImportAccess } from "@/lib/renewal/book-import-access"
-import type { ApprovalItem, ImportCounts, RowOutcome } from "@/lib/renewal/book-import-plan"
+import type { ImportCounts, ImportSummaryGroup, RowOutcome } from "@/lib/renewal/book-import-plan"
 
 import { ColumnHeadings, Hint, KpiTile, PageHeader, Pill, PillTabs, money, plural, shortDateTime } from "../ui"
 import type { Tone } from "../ui"
@@ -26,15 +23,17 @@ export type CatalogPlan = {
   priceBiAnnuallyMinor: number | null
 }
 
-type Tier = "essential" | "meal" | "premium" | "feast"
-const TIERS: ReadonlyArray<{ key: Tier; label: string }> = [
-  { key: "essential", label: "Essential" },
-  { key: "meal", label: "Meal" },
-  { key: "premium", label: "Premium" },
-  { key: "feast", label: "Feast" },
-]
-/** Radix Select cannot hold an empty value. */
-const NONE = "none"
+/** The catalog's licences, each with its plans, as the book's Licence Plan cell is matched to them. */
+function licencesOf(plans: readonly CatalogPlan[]): Array<{ licence: string; plans: CatalogPlan[] }> {
+  const byKey = new Map<string, { licence: string; plans: CatalogPlan[] }>()
+  for (const plan of plans) {
+    const key = plan.licensePlan.toLowerCase().replace(/[^a-z0-9]/g, "")
+    const entry = byKey.get(key) ?? { licence: plan.licensePlan.toUpperCase(), plans: [] }
+    entry.plans.push(plan)
+    byKey.set(key, entry)
+  }
+  return [...byKey.values()].sort((left, right) => left.licence.localeCompare(right.licence))
+}
 
 type Filter = "all" | "create" | "update" | "unchanged" | "warning" | "error" | "expiry"
 const PAGE_SIZE = 100
@@ -64,7 +63,7 @@ const RUN_PILL: Record<BookImportRunSummary["status"] | "partial", { label: stri
 
 /** What the report on screen is: a preview, the commit just made, or an earlier commit. */
 type Shown =
-  | { kind: "dry-run"; report: BookImportReport; optionsKey: string; file: File }
+  | { kind: "dry-run"; report: BookImportReport; file: File }
   | { kind: "committed"; report: BookImportCommitReport }
   | { kind: "past"; run: BookImportRunDetail }
 
@@ -73,24 +72,15 @@ type Shown =
  *
  * The dry run writes nothing. Commit sends the same file back with the dry
  * run's hash, so what is committed is what was previewed; changing the file
- * or any option asks for a fresh dry run first. Re-running the same book
- * reports every row unchanged.
+ * asks for a fresh dry run first. Re-running the same book reports every row
+ * unchanged. The book's prices are final: committing approves them, so a
+ * book with prices over the variance threshold needs the approve key.
  */
-export function ImportView({
-  access,
-  plans,
-  initialPlanByTier,
-}: {
-  access: ImportAccess
-  plans: CatalogPlan[]
-  initialPlanByTier: Partial<Record<Tier, string>>
-}) {
+export function ImportView({ access, plans }: { access: ImportAccess; plans: CatalogPlan[] }) {
   const { showToast } = useToast()
   const fileInput = React.useRef<HTMLInputElement>(null)
   const [file, setFile] = React.useState<File | null>(null)
-  const [planByTier, setPlanByTier] = React.useState<Partial<Record<Tier, string>>>(initialPlanByTier)
-  const [defaultPlanId, setDefaultPlanId] = React.useState<string | null>(null)
-  const [approvePrices, setApprovePrices] = React.useState(false)
+  const licences = React.useMemo(() => licencesOf(plans), [plans])
   const [running, setRunning] = React.useState<"dry-run" | "commit" | null>(null)
   const [requestError, setRequestError] = React.useState<string | null>(null)
   const [shown, setShown] = React.useState<Shown | null>(null)
@@ -100,12 +90,6 @@ export function ImportView({
   const [runsLoading, setRunsLoading] = React.useState(true)
   const [runsError, setRunsError] = React.useState<string | null>(null)
   const [openingRun, setOpeningRun] = React.useState<string | null>(null)
-
-  const options = React.useMemo(
-    () => ({ planByTier, defaultPlanId, approvePrices: access.canApprovePrices && approvePrices }),
-    [planByTier, defaultPlanId, approvePrices, access.canApprovePrices]
-  )
-  const optionsKey = JSON.stringify(options)
 
   const loadRuns = React.useCallback(async () => {
     setRunsLoading(true)
@@ -127,12 +111,10 @@ export function ImportView({
 
   async function send(
     path: string,
-    optionsJson: string,
     extra: Record<string, string> = {}
   ): Promise<{ report?: BookImportCommitReport; error?: string; ok: boolean }> {
     const form = new FormData()
     form.append("file", file as File)
-    form.append("options", optionsJson)
     for (const [key, value] of Object.entries(extra)) form.append(key, value)
     const response = await fetch(path, { method: "POST", body: form })
     const payload = (await response.json().catch(() => ({}))) as { report?: BookImportCommitReport; error?: string }
@@ -144,12 +126,12 @@ export function ImportView({
     setRunning("dry-run")
     setRequestError(null)
     try {
-      const result = await send("/api/renewals/import/dry-run", optionsKey)
+      const result = await send("/api/renewals/import/dry-run")
       if (!result.ok || !result.report) {
         setRequestError(result.error ?? "Unable to read the renewal book.")
         return
       }
-      setShown({ kind: "dry-run", report: result.report, optionsKey, file })
+      setShown({ kind: "dry-run", report: result.report, file })
     } catch {
       setRequestError("Unable to reach the server. Try again.")
     } finally {
@@ -162,13 +144,7 @@ export function ImportView({
     setRunning("commit")
     setRequestError(null)
     try {
-      // Only the approvals listed in the confirmation are approved: their keys
-      // carry this dry run's file hash, scope, plan, term and price.
-      const commitOptions = JSON.stringify({
-        ...options,
-        approvedKeys: options.approvePrices ? shown.report.approvals.map((approval) => approval.key) : null,
-      })
-      const result = await send("/api/renewals/import/commit", commitOptions, { sha256: shown.report.sha256 })
+      const result = await send("/api/renewals/import/commit", { sha256: shown.report.sha256 })
       if (!result.ok || !result.report) {
         setRequestError(result.error ?? "Unable to commit the renewal book.")
         return
@@ -202,16 +178,18 @@ export function ImportView({
     }
   }
 
-  const stale = shown?.kind === "dry-run" && (shown.optionsKey !== optionsKey || shown.file !== file)
+  const stale = shown?.kind === "dry-run" && shown.file !== file
   const commitBlocker = !access.canCommit
     ? `Committing also needs: ${access.missingForCommit.join(", ")}.`
     : shown?.kind !== "dry-run"
       ? "Run the dry run first."
       : stale
-        ? "The file or options changed since the dry run. Run it again first."
+        ? "The file changed since the dry run. Run it again first."
         : shown.report.counts.create + shown.report.counts.update === 0
           ? "Nothing to write: every row is unchanged or an error."
-          : null
+          : shown.report.approvals.length > 0 && !access.canApprovePrices
+            ? `This book has ${plural(shown.report.approvals.length, "agreed price")} over the variance threshold. Committing approves them, which needs the Plan Catalog approve-override key. Ask someone who holds it to commit.`
+            : null
 
   return (
     <div className="animate-in fade-in slide-in-from-bottom-2 flex flex-col gap-5">
@@ -222,10 +200,11 @@ export function ImportView({
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">1. Book and plans</CardTitle>
+          <CardTitle className="text-base">1. Book</CardTitle>
           <CardDescription>
-            Each Licence Plan in the book is priced from the plan chosen for it. The default plan covers rows whose Licence Plan is blank or not
-            one of the four.
+            Each row&apos;s Licence Plan finds the active plan with that licence, ignoring case, spaces and punctuation. Where plans share a
+            licence, the one whose price for the row&apos;s term is the book&apos;s price is used. A row no plan fits imports without a plan
+            and is listed under Fix before commit.
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
@@ -251,36 +230,31 @@ export function ImportView({
               The plan catalog has no active plans. Add them under Plan Catalog before importing.
             </p>
           ) : (
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-              {TIERS.map((tier) => (
-                <PlanSelect
-                  key={tier.key}
-                  label={tier.label}
-                  plans={plans.filter((plan) => plan.licensePlan === tier.key)}
-                  value={planByTier[tier.key] ?? null}
-                  onChange={(value) =>
-                    setPlanByTier((current) => {
-                      const next = { ...current }
-                      if (value) next[tier.key] = value
-                      else delete next[tier.key]
-                      return next
-                    })
-                  }
-                />
-              ))}
-              <PlanSelect label="Default plan" plans={plans} value={defaultPlanId} onChange={setDefaultPlanId} />
+            <div className="flex flex-col gap-1.5">
+              <span className="text-muted-foreground text-xs">Licences with an active plan</span>
+              <div className="flex flex-wrap gap-1.5">
+                {licences.map((entry) => (
+                  <Hint
+                    key={entry.licence}
+                    content={entry.plans
+                      .map((plan) => `${plan.name}: ${money(plan.priceAnnuallyMinor)}/yr, ${money(plan.priceBiAnnuallyMinor)}/6 mo`)
+                      .join(" · ")}
+                  >
+                    <span className="bg-muted rounded-full px-2.5 py-0.5 text-xs font-medium">
+                      {entry.licence}
+                      {entry.plans.length > 1 ? ` · ${entry.plans.length} plans` : ""}
+                    </span>
+                  </Hint>
+                ))}
+              </div>
             </div>
           )}
 
-          {access.canApprovePrices ? (
-            <div className="flex items-start gap-2">
-              <Checkbox id="approve-prices" checked={approvePrices} onCheckedChange={(checked) => setApprovePrices(checked === true)} />
-              <Label htmlFor="approve-prices" className="text-sm leading-snug font-normal">
-                Approve imported prices. Prices over the variance threshold are otherwise created pending, waiting in Actions Required for
-                someone with the approve key. You are recorded as the approver.
-              </Label>
-            </div>
-          ) : null}
+          <p className="text-muted-foreground text-xs">
+            The book&apos;s price is final: catalog when it equals the plan&apos;s price for the term, otherwise an agreed price. Committing
+            approves every imported price in your name; a book with prices over the variance threshold needs the approve-override key to
+            commit.
+          </p>
 
           <div className="flex flex-wrap items-center gap-3">
             <Button size="sm" onClick={() => void dryRun()} disabled={!file || running !== null || plans.length === 0}>
@@ -380,7 +354,6 @@ export function ImportView({
           if (running !== "commit") setConfirming(open)
         }}
         report={shown?.kind === "dry-run" ? shown.report : null}
-        approvePrices={options.approvePrices}
         loading={running === "commit"}
         onConfirm={() => void commit()}
       />
@@ -396,25 +369,21 @@ function changedLine(counts: ImportCounts): string {
   return `${counts.create} created · ${counts.update} updated · ${counts.unchanged} unchanged · ${counts.error} errors${failed}`
 }
 
-const TERM_LABEL: Record<ApprovalItem["term"], string> = { annually: "yearly", bi_annually: "every 6 months" }
-
 /**
- * The commit confirmation. With "approve imported prices" on, it lists every
- * agreed price the commit will approve, with the catalog price and the
- * variance, so the approver sees each one; only these are approved.
+ * The commit confirmation. The book's prices are final, so it says how many
+ * agreed prices over the variance threshold the commit approves in the
+ * committer's name; each is listed, with its variance, under For information.
  */
 function CommitDialog({
   open,
   onOpenChange,
   report,
-  approvePrices,
   loading,
   onConfirm,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   report: BookImportReport | null
-  approvePrices: boolean
   loading: boolean
   onConfirm: () => void
 }) {
@@ -427,7 +396,7 @@ function CommitDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className={approvePrices && approvals.length > 0 ? "max-w-2xl" : "max-w-md"}>
+      <DialogContent className="max-w-md">
         <DialogHeader>
           <DialogTitle>Commit the renewal book?</DialogTitle>
           <DialogDescription>
@@ -437,51 +406,11 @@ function CommitDialog({
             {counts.priceConflicts > 0 ? `${plural(counts.priceConflicts, "row")} keep the price set in SIMS. ` : ""}
           </DialogDescription>
         </DialogHeader>
-        {approvePrices ? (
-          approvals.length === 0 ? (
-            <p className="text-muted-foreground text-sm">No imported price needs approving.</p>
-          ) : (
-            <div className="flex flex-col gap-2">
-              <p className="text-sm">
-                These {plural(approvals.length, "agreed price")} will be approved in your name. Nothing else is approved.
-              </p>
-              <div className="max-h-72 overflow-auto rounded-md border">
-                <table className="w-full text-xs">
-                  <thead className="bg-muted/50 text-muted-foreground sticky top-0">
-                    <tr className="text-left">
-                      <th className="px-2 py-1.5 font-medium">Outlet</th>
-                      <th className="px-2 py-1.5 font-medium">Plan</th>
-                      <th className="px-2 py-1.5 text-right font-medium">Catalog</th>
-                      <th className="px-2 py-1.5 text-right font-medium">Agreed</th>
-                      <th className="px-2 py-1.5 text-right font-medium">Variance</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {approvals.map((approval) => (
-                      <tr key={approval.key} className="border-t">
-                        <td className="px-2 py-1.5">
-                          <span className="font-medium">{approval.franchiseId}</span>{" "}
-                          <span className="text-muted-foreground">
-                            {approval.outletId === null ? "whole franchise" : (approval.outletName ?? approval.outletId)}
-                          </span>
-                        </td>
-                        <td className="px-2 py-1.5">
-                          {approval.planName}, {TERM_LABEL[approval.term]}
-                        </td>
-                        <td className="px-2 py-1.5 text-right tabular-nums">{money(approval.catalogMinor)}</td>
-                        <td className="px-2 py-1.5 text-right tabular-nums">{money(approval.agreedMinor)}</td>
-                        <td className="px-2 py-1.5 text-right tabular-nums">
-                          {approval.variancePercent > 0 ? "+" : ""}
-                          {approval.variancePercent}%
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )
-        ) : null}
+        <p className="text-sm">
+          {approvals.length === 0
+            ? "No imported price is over the variance threshold. Every price is set as the book says."
+            : `${plural(approvals.length, "agreed price")} over the variance threshold will be approved in your name (listed under For information). Every other price is set as the book says.`}
+        </p>
         <DialogFooter>
           <Button type="button" variant="outline" disabled={loading} onClick={() => onOpenChange(false)}>
             Cancel
@@ -503,37 +432,6 @@ function CommitDialog({
   )
 }
 
-function PlanSelect({
-  label,
-  plans,
-  value,
-  onChange,
-}: {
-  label: string
-  plans: CatalogPlan[]
-  value: string | null
-  onChange: (value: string | null) => void
-}) {
-  return (
-    <div className="flex flex-col gap-1.5">
-      <Label className="text-xs">{label}</Label>
-      <Select value={value ?? NONE} onValueChange={(next) => onChange(next === NONE ? null : next)}>
-        <SelectTrigger className="h-8 w-full">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value={NONE}>{plans.length === 0 ? "No plan of this tier" : "None"}</SelectItem>
-          {plans.map((plan) => (
-            <SelectItem key={plan.id} value={plan.id}>
-              {plan.name} · {money(plan.priceAnnuallyMinor)}/yr
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-    </div>
-  )
-}
-
 function ReportCard({ shown, stale, action }: { shown: Shown; stale: boolean; action: React.ReactNode }) {
   const [filter, setFilter] = React.useState<Filter>("all")
   const [search, setSearch] = React.useState("")
@@ -541,6 +439,7 @@ function ReportCard({ shown, stale, action }: { shown: Shown; stale: boolean; ac
 
   const counts = shown.kind === "past" ? shown.run.counts : shown.report.counts
   const rows = shown.kind === "past" ? shown.run.rows : shown.report.rows
+  const summary = shown.kind === "past" ? shown.run.summary : shown.report.summary
   const title =
     shown.kind === "dry-run"
       ? `2. Dry run of ${shown.report.fileName}`
@@ -570,7 +469,9 @@ function ReportCard({ shown, stale, action }: { shown: Shown; stale: boolean; ac
           <CardTitle className="text-base">{title}</CardTitle>
           <CardDescription>
             {shown.kind === "dry-run"
-              ? "Nothing has been written. Check the errors and warnings, then commit."
+              ? shown.report.approvals.length > 0
+                ? `Nothing has been written. ${plural(shown.report.approvals.length, "agreed price")} over the ${shown.report.thresholdPercent}% variance threshold: committing approves them, which needs the approve-override key.`
+                : "Nothing has been written. Check Fix before commit, then commit."
               : shown.kind === "committed" && shown.report.failedFranchises > 0
                 ? `${plural(shown.report.failedFranchises, "franchise")} rolled back and saved nothing; their rows are errors. Run the import again to retry them.`
                 : "Running the same book again changes nothing."}
@@ -581,12 +482,22 @@ function ReportCard({ shown, stale, action }: { shown: Shown; stale: boolean; ac
             </p>
           ) : null}
           {stale ? (
-            <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-400">The file or options changed since this dry run.</p>
+            <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-400">The file changed since this dry run.</p>
           ) : null}
         </div>
         {action}
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
+        <ReportSummary
+          groups={summary}
+          legacy={rows.length > 0 && rows.every((row) => row.notes === undefined)}
+          onPickRow={(row) => {
+            setFilter("all")
+            setSearch(`${row.fid}:${row.oid}`)
+            setLimit(PAGE_SIZE)
+          }}
+        />
+
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <KpiTile label="Rows" value={String(counts.rows)} meta={plural(counts.franchises, "franchise")} />
           <KpiTile label="Create" value={String(counts.create)} onClick={() => setFilter("create")} hint="Rows that add something new: a plan price, a PIC, a contact or a billing profile." />
@@ -667,6 +578,167 @@ function ReportCard({ shown, stale, action }: { shown: Shown; stale: boolean; ac
         ) : null}
       </CardContent>
     </Card>
+  )
+}
+
+const GROUP_TONE: Record<ImportSummaryGroup["key"], { box: string; title: string; empty: string }> = {
+  fix: {
+    box: "border-red-200 dark:border-red-900/60",
+    title: "text-red-700 dark:text-red-400",
+    empty: "Nothing to fix.",
+  },
+  change: {
+    box: "border-blue-200 dark:border-blue-900/60",
+    title: "text-blue-700 dark:text-blue-400",
+    empty: "Nothing will change.",
+  },
+  info: {
+    box: "border-border",
+    title: "text-muted-foreground",
+    empty: "Nothing to note.",
+  },
+}
+
+/** Rows listed per heading before "show all". */
+const SUMMARY_ROWS = 12
+
+/**
+ * The summary at the top of the report: Fix before commit, Will change, For
+ * information. Each heading lists its rows by row number and FID:OID; picking
+ * one finds it in the row list below.
+ */
+function ReportSummary({
+  groups,
+  legacy,
+  onPickRow,
+}: {
+  groups: ImportSummaryGroup[]
+  /** A run saved before 4.50.0: its rows carry nothing to summarise. */
+  legacy: boolean
+  onPickRow: (row: { fid: string; oid: string }) => void
+}) {
+  if (legacy) {
+    return <p className="text-muted-foreground text-xs">This import was saved before the summary existed; see the rows below.</p>
+  }
+  if (groups.every((group) => group.items.length === 0)) {
+    return null
+  }
+  return (
+    <div className="grid gap-3 lg:grid-cols-3">
+      {groups.map((group) => {
+        const tone = GROUP_TONE[group.key]
+        return (
+          <section key={group.key} className={`flex flex-col gap-2 rounded-lg border p-3 ${tone.box}`}>
+            <h3 className={`text-sm font-semibold ${tone.title}`}>{group.title}</h3>
+            {group.items.length === 0 ? (
+              <p className="text-muted-foreground text-xs">{tone.empty}</p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {group.items.map((item) => (
+                  <SummaryItem key={`${item.code}-${item.detail ?? ""}`} item={item} onPickRow={onPickRow} />
+                ))}
+              </ul>
+            )}
+          </section>
+        )
+      })}
+    </div>
+  )
+}
+
+function SummaryItem({
+  item,
+  onPickRow,
+}: {
+  item: ImportSummaryGroup["items"][number]
+  onPickRow: (row: { fid: string; oid: string }) => void
+}) {
+  const [expanded, setExpanded] = React.useState(false)
+  const shownRows = expanded ? item.rows : item.rows.slice(0, SUMMARY_ROWS)
+  if (item.rows.some((row) => row.price)) {
+    return (
+      <li className="flex flex-col gap-1">
+        <span className="text-xs font-medium">
+          {item.label} <span className="text-muted-foreground font-normal">· {plural(item.rows.length, "row")}</span>
+        </span>
+        <div className="max-h-64 overflow-auto rounded-md border">
+          <table className="w-full text-[11px]">
+            <thead className="bg-muted/50 text-muted-foreground sticky top-0">
+              <tr className="text-left">
+                <th className="px-1.5 py-1 font-medium">Row</th>
+                <th className="px-1.5 py-1 font-medium">Plan</th>
+                <th className="px-1.5 py-1 text-right font-medium">Catalog</th>
+                <th className="px-1.5 py-1 text-right font-medium">Book</th>
+                <th className="px-1.5 py-1 text-right font-medium">Var.</th>
+              </tr>
+            </thead>
+            <tbody>
+              {shownRows.map((row) => (
+                <tr key={row.rowNumber} className="border-t">
+                  <td className="px-1.5 py-1">
+                    <button
+                      type="button"
+                      onClick={() => onPickRow(row)}
+                      className="font-mono hover:underline"
+                      title="Find this row below"
+                    >
+                      {row.rowNumber} · {row.fid}:{row.oid}
+                    </button>
+                  </td>
+                  <td className="px-1.5 py-1">{row.price?.planName ?? "—"}</td>
+                  <td className="px-1.5 py-1 text-right tabular-nums">{row.price ? money(row.price.catalogMinor) : "—"}</td>
+                  <td className="px-1.5 py-1 text-right tabular-nums">{row.price ? money(row.price.bookMinor) : "—"}</td>
+                  <td
+                    className={`px-1.5 py-1 text-right tabular-nums ${row.price?.overThreshold ? "font-medium text-amber-700 dark:text-amber-400" : ""}`}
+                    title={row.price?.overThreshold ? "Over the variance threshold: committing approves it" : undefined}
+                  >
+                    {row.price ? `${row.price.variancePercent > 0 ? "+" : ""}${row.price.variancePercent}%` : "—"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {item.rows.length > SUMMARY_ROWS ? (
+          <button
+            type="button"
+            onClick={() => setExpanded((current) => !current)}
+            className="text-muted-foreground self-start px-1 text-[11px] underline-offset-2 hover:underline"
+          >
+            {expanded ? "Show fewer" : `+${item.rows.length - SUMMARY_ROWS} more`}
+          </button>
+        ) : null}
+      </li>
+    )
+  }
+  return (
+    <li className="flex flex-col gap-1">
+      <span className="text-xs font-medium">
+        {item.label} <span className="text-muted-foreground font-normal">· {plural(item.rows.length, "row")}</span>
+      </span>
+      <div className="flex flex-wrap gap-1">
+        {shownRows.map((row) => (
+          <button
+            key={row.rowNumber}
+            type="button"
+            onClick={() => onPickRow(row)}
+            className="bg-muted hover:bg-muted/70 rounded px-1.5 py-0.5 font-mono text-[11px]"
+            title="Find this row below"
+          >
+            {row.rowNumber} · {row.fid || "—"}:{row.oid || "—"}
+          </button>
+        ))}
+        {item.rows.length > SUMMARY_ROWS ? (
+          <button
+            type="button"
+            onClick={() => setExpanded((current) => !current)}
+            className="text-muted-foreground px-1 text-[11px] underline-offset-2 hover:underline"
+          >
+            {expanded ? "Show fewer" : `+${item.rows.length - SUMMARY_ROWS} more`}
+          </button>
+        ) : null}
+      </div>
+    </li>
   )
 }
 

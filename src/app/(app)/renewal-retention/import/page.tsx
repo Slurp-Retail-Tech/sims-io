@@ -2,7 +2,6 @@ import type { Metadata } from "next"
 
 import { requirePageAccess } from "@/lib/auth-server"
 import { evaluateImportAccess, PLANS_MANAGE_KEY } from "@/lib/renewal/book-import-access"
-import { defaultPlanByTier } from "@/lib/renewal/book-import-plan"
 import { listPlans } from "@/lib/renewal/plans"
 
 import { ImportView } from "./import-view"
@@ -22,11 +21,5 @@ export default async function RenewalImportPage() {
     priceAnnuallyMinor: plan.priceAnnuallyMinor,
     priceBiAnnuallyMinor: plan.priceBiAnnuallyMinor,
   }))
-  return (
-    <ImportView
-      access={evaluateImportAccess(user)}
-      plans={catalog}
-      initialPlanByTier={defaultPlanByTier(catalog)}
-    />
-  )
+  return <ImportView access={evaluateImportAccess(user)} plans={catalog} />
 }

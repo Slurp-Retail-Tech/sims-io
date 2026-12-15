@@ -24,6 +24,7 @@ import {
   readBookWorkbook,
   readIdentifier,
   registrationType,
+  ssmNumberDigits,
   splitPhoneCell,
 } from "./book-import-parse.ts"
 
@@ -115,11 +116,14 @@ test("parsePaymentPlan maps the book's terms and nothing else", () => {
   assert.equal(parsePaymentPlan(""), null)
 })
 
-test("parseLicencePlan is case-insensitive and keeps unknown tiers aside", () => {
-  assert.deepEqual(parseLicencePlan("Essential"), { tier: "essential", unknown: null })
-  assert.deepEqual(parseLicencePlan("FEAST"), { tier: "feast", unknown: null })
-  assert.deepEqual(parseLicencePlan("Snack"), { tier: null, unknown: "Snack" })
-  assert.deepEqual(parseLicencePlan(""), { tier: null, unknown: null })
+test("parseLicencePlan keeps any licence as written, spaces collapsed", () => {
+  for (const licence of ["ESSENTIAL", "MEAL", "PREMIUM", "FEAST", "PLUS", "SNACK", "2ND CENTRAL"]) {
+    assert.equal(parseLicencePlan(licence), licence)
+  }
+  assert.equal(parseLicencePlan("  2ND   CENTRAL "), "2ND CENTRAL")
+  assert.equal(parseLicencePlan("Snack"), "Snack")
+  assert.equal(parseLicencePlan(""), null)
+  assert.equal(parseLicencePlan(null), null)
 })
 
 test("parseBookFlags: off, hold or nothing; never on", () => {
@@ -137,7 +141,7 @@ test("parseBookFlags: off, hold or nothing; never on", () => {
   assert.equal(parseBookFlags("CONTOH RESELLER", "ACTIVE").flags.reseller, "CONTOH RESELLER")
   assert.equal(parseBookFlags("SLURP", "ACTIVE").flags.reseller, null)
 
-  for (const status of ["Closed", "Switched System", "Discontinued", "MIA"]) {
+  for (const status of ["Closed", "Switched System", "Discontinued", "MIA", "TERMINATED", "Terminated"]) {
     const { flags } = parseBookFlags("SLURP", status)
     assert.deepEqual(flags.activity, { kind: "off", reason: `Status ${status}` }, status)
     assert.deepEqual(flags.hold, { kind: "none" })
@@ -153,6 +157,17 @@ test("parseBookFlags: off, hold or nothing; never on", () => {
   const unknown = parseBookFlags("SLURP", "Others")
   assert.deepEqual(unknown.flags, { reseller: null, activity: { kind: "none" }, hold: { kind: "none" }, saysActive: false })
   assert.match(unknown.warning ?? "", /"Others" is not one the import knows/)
+  assert.equal(unknown.unknownStatus, "Others")
+
+  // TERMINATED switches off like Closed; EXPIRED and INACTIVE stay report-only.
+  assert.deepEqual(parseBookFlags("SLURP", "TERMINATED").flags.activity, { kind: "off", reason: "Status TERMINATED" })
+  for (const status of ["EXPIRED", "INACTIVE"]) {
+    const reported = parseBookFlags("SLURP", status)
+    assert.deepEqual(reported.flags.activity, { kind: "none" }, status)
+    assert.deepEqual(reported.flags.hold, { kind: "none" }, status)
+    assert.equal(reported.unknownStatus, status)
+  }
+  assert.equal(parseBookFlags("SLURP", "ACTIVE").unknownStatus, undefined)
 })
 
 test("splitPhoneCell splits on every separator and keeps Malaysian mobiles only", () => {
@@ -210,6 +225,28 @@ test("readIdentifier takes the displayed text and refuses mangled numbers", () =
   assert.deepEqual(readIdentifier("TIN", "", null), { value: null, warning: null })
 })
 
+test("readIdentifier reads a 12-digit SSM number stored as a number, whatever it displays", () => {
+  const ssm = { expectedDigits: 12, acceptSsmNumber: true }
+  // Stored exactly; only the General format's display is shortened.
+  assert.deepEqual(readIdentifier("Registration / ID No", 202001012345, "2.02001E+11", ssm), { value: "202001012345", warning: null })
+  assert.deepEqual(readIdentifier("Registration / ID No", 199701004321, "1.99701E+11", ssm), { value: "199701004321", warning: null })
+  assert.equal(ssmNumberDigits(202001012345), "202001012345")
+  // Not an SSM year, not 12 digits, not whole, or text: today's rules.
+  assert.equal(ssmNumberDigits(900101145555), null)
+  assert.equal(ssmNumberDigits(20200101234), null)
+  assert.equal(ssmNumberDigits(2020010123456), null)
+  assert.equal(ssmNumberDigits(202001012345.5), null)
+  assert.equal(ssmNumberDigits("202001012345"), null)
+  const mykad = readIdentifier("Registration / ID No", 900101145555, "9.00101E+11", ssm)
+  assert.equal(mykad.value, null)
+  assert.match(mykad.warning ?? "", /shows as "9\.00101E\+11"/)
+  const typed = readIdentifier("Registration / ID No", "2.02001E+11", null, ssm)
+  assert.equal(typed.value, null, "exponent text has truly lost its digits")
+  assert.match(typed.warning ?? "", /digits are lost/)
+  // Other identifier columns never take the shortcut.
+  assert.equal(readIdentifier("TIN", 202001012345, "2.02001E+11").value, null)
+})
+
 test("addressParts finds the postcode and state an address spells out", () => {
   assert.deepEqual(addressParts("NO 1, JALAN CONTOH 2\n43000 KAJANG\nSELANGOR"), { postcode: "43000", state: "Selangor" })
   assert.deepEqual(addressParts("LOT 9, 75000 Malacca"), { postcode: "75000", state: "Melaka" })
@@ -242,7 +279,7 @@ test("parseBook finds the header below title rows and reads a full row", () => {
   assert.equal(row.fid, "9001")
   assert.equal(row.expiryDate, "2027-06-30")
   assert.equal(row.term, "annually")
-  assert.equal(row.tier, "essential")
+  assert.equal(row.licence, "Essential")
   assert.equal(row.priceMinor, 120000)
   assert.deepEqual(row.errors, [])
   assert.deepEqual(row.warnings, [])
@@ -268,7 +305,7 @@ test("parseBook matches headers case-insensitively and ignores spacing", () => {
   const header = HEADER.map((heading) => `  ${heading.toUpperCase().replace(/ /g, "  ")} `)
   header[header.indexOf("  LICENCE  PLAN ")] = "License Plan"
   const book = parseBook([header, bookRow(BASE)])
-  assert.equal(book.rows[0].tier, "essential")
+  assert.equal(book.rows[0].licence, "Essential")
   assert.equal(book.rows[0].priceMinor, 120000)
 })
 
@@ -338,15 +375,21 @@ test("readBookWorkbook reads identifiers and phones as the spreadsheet shows the
     bookRow({ ...BASE, OID: "1", "Registration / ID No": 202001000101 }),
     bookRow({ ...BASE, OID: "2", "Registration / ID No": 202001000101 }),
     bookRow({ ...BASE, OID: "3", "Registration / ID No": 50101101234, "Contact Number 1": 123456789 }),
+    bookRow({ ...BASE, OID: "4", "Registration / ID No": 900101145555 }),
   ])
   // Row 3 has the column formatted to show every digit; row 2 is left General.
   sheet[`${column("Registration / ID No")}3`].z = "0"
   sheet[`${column("Registration / ID No")}4`].z = "0"
   const book = parseBook(readBookWorkbook(xlsx(["Main List", sheet])))
-  const [general, formatted, lost] = book.rows
+  const [general, formatted, lost, notSsm] = book.rows
 
-  assert.equal(general.billing.registrationNo, null, "General format shows 2.02001E+11")
-  assert.match(general.warnings.join(" "), /Registration \/ ID No shows as "2\.02001E\+11"/)
+  // General format shows 2.02001E+11, but the cell holds all twelve digits of an SSM number.
+  assert.equal(general.billing.registrationNo, "202001000101")
+  assert.equal(general.billing.regNoType, "BRN")
+  assert.doesNotMatch(general.warnings.join(" "), /Registration/)
+  // Twelve digits that are not an SSM year keep today's warning.
+  assert.equal(notSsm.billing.registrationNo, null)
+  assert.match(notSsm.warnings.join(" "), /Registration \/ ID No shows as "9\.00101E\+11"/)
   assert.equal(formatted.billing.registrationNo, "202001000101")
   assert.equal(formatted.billing.regNoType, "BRN")
   assert.equal(lost.billing.registrationNo, null)

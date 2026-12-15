@@ -26,17 +26,18 @@ import { createLogger } from "../logger.ts"
 import { normalizePhone } from "../phone.ts"
 import { todayInAppZone } from "./app-date.ts"
 import { refreshOpenDocuments } from "./billing-profiles.ts"
+import { priceApprovalRefusal } from "./book-import-access.ts"
 import { parseBook, phoneVariants, readBookWorkbook } from "./book-import-parse.ts"
 import type { ParsedBookRow } from "./book-import-parse.ts"
 import {
   NEW_ID_PREFIX,
   WorkingState,
   buildFranchiseAliases,
+  buildImportSummary,
   planBookImport,
   planFranchise,
   countSavedRows,
   summarizeOutcomes,
-  validateImportOptions,
 } from "./book-import-plan.ts"
 import type {
   ApprovalItem,
@@ -46,7 +47,7 @@ import type {
   ContactSnapshot,
   FranchisePlan,
   ImportCounts,
-  ImportOptionsInput,
+  ImportSummaryGroup,
   PicHolder,
   PlanSnapshot,
   PlannedOp,
@@ -70,6 +71,12 @@ const IMPORT_LOCK_NAME = "sims:renewal-book-import"
 
 /** Options the person chose, or the file, are not usable as given. */
 export class BookImportInputError extends Error {}
+/**
+ * Committing would approve prices over the variance threshold, and the person
+ * lacks the approve-override key. The book's price is final, so the commit is
+ * refused rather than leaving those prices pending.
+ */
+export class BookImportApprovalError extends Error {}
 /** The commit cannot start: another is running, or the file is not the one previewed. */
 export class BookImportConflictError extends Error {}
 /** A franchise's state changed under the import; its transaction rolls back. */
@@ -82,8 +89,14 @@ export type BookImportReport = {
   missingColumns: string[]
   thresholdPercent: number
   counts: ImportCounts
+  /** Fix before commit, Will change, For information: each heading with its rows. */
+  summary: ImportSummaryGroup[]
   rows: RowOutcome[]
-  /** Agreed prices the commit would approve (dry run) or approved (commit). */
+  /**
+   * Agreed prices over the variance threshold that committing approves (dry
+   * run) or approved (commit). Any here means committing needs the
+   * approve-override key.
+   */
   approvals: ApprovalItem[]
 }
 
@@ -110,7 +123,7 @@ export type BookImportRunSummary = {
   finishedAt: string | null
 }
 
-export type BookImportRunDetail = BookImportRunSummary & { rows: RowOutcome[] }
+export type BookImportRunDetail = BookImportRunSummary & { rows: RowOutcome[]; summary: ImportSummaryGroup[] }
 
 // ---------------------------------------------------------------------------
 // Reading the state the planner compares against
@@ -239,7 +252,7 @@ export async function loadBookState(db: Queryable, scope: StateScope): Promise<B
 
     const [profileRows] = await db.query<RowDataPacket[]>(
       `SELECT franchise_id, legal_name, reg_no_type, registration_no, old_registration_no, tin, sst_no,
-              billing_street, billing_postcode, billing_state, source, match_status
+              billing_street, billing_city, billing_postcode, billing_state, source, match_status
          FROM renewal_billing_profiles WHERE franchise_id IN (${placeholders(keyList)})`,
       keyList
     )
@@ -253,6 +266,7 @@ export async function loadBookState(db: Queryable, scope: StateScope): Promise<B
         tin: row.tin ?? null,
         sstNo: row.sst_no ?? null,
         street: row.billing_street ?? null,
+        city: row.billing_city ?? null,
         postcode: row.billing_postcode ?? null,
         state: row.billing_state ?? null,
         source: row.source as ProfileSnapshot["source"],
@@ -282,6 +296,7 @@ export async function loadBookState(db: Queryable, scope: StateScope): Promise<B
   const contacts = await loadContacts(db, scope, canonical)
   const plans: PlanSnapshot[] = (await listPlans({}, db)).map((plan) => ({
     id: plan.id,
+    code: plan.planCode,
     name: plan.planName,
     licensePlan: plan.licensePlan,
     priceAnnuallyMinor: plan.priceAnnuallyMinor,
@@ -384,24 +399,15 @@ type Prepared = {
   options: BookImportOptions
 }
 
-async function prepare(bytes: Buffer, input: ImportOptionsInput): Promise<Prepared> {
+async function prepare(bytes: Buffer): Promise<Prepared> {
   const parsed = parseBook(readBookWorkbook(bytes))
   const settings = await loadRenewalSettings()
   const state = await loadBookState(getPool(), scopeOf(parsed.rows))
-  const optionErrors = validateImportOptions(input, state.plans)
-  if (optionErrors.length > 0) {
-    throw new BookImportInputError(optionErrors.join(" "))
-  }
   return {
     sha256: sha256Of(bytes),
     parsed,
     state,
     options: {
-      planByTier: input.planByTier,
-      defaultPlanId: input.defaultPlanId,
-      approvePrices: input.approvePrices,
-      approvedKeys: input.approvedKeys === null ? null : new Set(input.approvedKeys),
-      fileSha256: sha256Of(bytes),
       thresholdPercent: settings.overrideVarianceThresholdPct,
       importDate: todayInAppZone(),
     },
@@ -409,16 +415,8 @@ async function prepare(bytes: Buffer, input: ImportOptionsInput): Promise<Prepar
 }
 
 /** Plan the import and report it. Writes nothing. */
-export async function dryRunBookImport(
-  fileName: string,
-  bytes: Buffer,
-  input: ImportOptionsInput
-): Promise<BookImportReport> {
-  // Planned with the options as given, approve box included, so the report
-  // shows exactly what committing those options would write.
-  // The dry run lists every price it would approve; the confirmation shows
-  // that list, and commit approves only what is on it.
-  const prepared = await prepare(bytes, { ...input, approvedKeys: null })
+export async function dryRunBookImport(fileName: string, bytes: Buffer): Promise<BookImportReport> {
+  const prepared = await prepare(bytes)
   const plan = planBookImport(prepared.parsed.rows, prepared.state, prepared.options)
   return {
     fileName,
@@ -427,6 +425,7 @@ export async function dryRunBookImport(
     missingColumns: prepared.parsed.missingColumns,
     thresholdPercent: prepared.options.thresholdPercent,
     counts: plan.counts,
+    summary: buildImportSummary(plan.rows),
     rows: plan.rows,
     approvals: plan.approvals,
   }
@@ -437,8 +436,10 @@ export async function dryRunBookImport(
  * own transaction, re-planned on fresh state. Records the run.
  *
  * `expectedSha256` is the dry run's: a commit of a different file than the
- * one previewed is refused. Approving prices applies only to the approvals
- * the dry run listed (`input.approvedKeys`, which carry that hash).
+ * one previewed is refused. The book's prices are final: every imported
+ * price is approved, the committer as approver. A book with prices over the
+ * variance threshold is refused (`BookImportApprovalError`) unless the
+ * committer holds the approve-override key.
  *
  * Each franchise's row outcomes are appended to the run record inside its
  * own transaction, so a run that stops part-way still shows which
@@ -447,9 +448,9 @@ export async function dryRunBookImport(
 export async function commitBookImport(params: {
   fileName: string
   bytes: Buffer
-  input: ImportOptionsInput
   expectedSha256: string
   userId: string
+  canApprovePrices: boolean
 }): Promise<BookImportCommitReport> {
   const sha256 = sha256Of(params.bytes)
   if (sha256 !== params.expectedSha256) {
@@ -473,15 +474,15 @@ export async function commitBookImport(params: {
 }
 
 async function runCommit(
-  params: { fileName: string; bytes: Buffer; input: ImportOptionsInput; userId: string },
+  params: { fileName: string; bytes: Buffer; userId: string; canApprovePrices: boolean },
   sha256: string
 ): Promise<BookImportCommitReport> {
-  const input: ImportOptionsInput = {
-    ...params.input,
-    approvedKeys: params.input.approvePrices ? (params.input.approvedKeys ?? []) : null,
-  }
-  const prepared = await prepare(params.bytes, input)
+  const prepared = await prepare(params.bytes)
   const plan = planBookImport(prepared.parsed.rows, prepared.state, prepared.options)
+  const refusal = priceApprovalRefusal(plan.approvals.length, params)
+  if (refusal) {
+    throw new BookImportApprovalError(refusal)
+  }
 
   const [inserted] = await getPool().query<ResultSetHeader>(
     `INSERT INTO renewal_book_imports (file_name, file_sha256, status, approve_prices, options_json, rows_json, created_by_user_id)
@@ -489,11 +490,11 @@ async function runCommit(
     [
       params.fileName.slice(0, 255),
       sha256,
-      input.approvePrices ? 1 : 0,
+      plan.approvals.length > 0 ? 1 : 0,
       JSON.stringify({
-        planByTier: input.planByTier,
-        defaultPlanId: input.defaultPlanId,
-        approvedKeys: input.approvedKeys?.length ?? 0,
+        planBy: "licence",
+        pricesFinal: true,
+        approvalsOnCommit: plan.approvals.length,
       }),
       params.userId,
     ]
@@ -526,9 +527,16 @@ async function runCommit(
           await lockFranchise(connection, group.franchiseKey)
           const fresh = await loadBookState(connection, scopeOf(group.rows, [group.franchiseKey]))
           const replanned = planFranchise(group, new WorkingState(fresh), prepared.options)
+          // Re-planned on fresh data: a price over the threshold that appeared
+          // since the book was checked still needs the approve key.
+          const lateRefusal = priceApprovalRefusal(replanned.approvals.length, params)
+          if (lateRefusal) {
+            throw new FranchiseConflictError(lateRefusal)
+          }
           await executeOps(connection, group.franchiseKey, replanned.ops, {
             userId: params.userId,
             thresholdPercent: prepared.options.thresholdPercent,
+            canApprovePrices: params.canApprovePrices,
           })
           // Inside the transaction: the outcome is recorded exactly when the writes are.
           await recordProgress(connection, summarizeOutcomes(group.rows, new Map(), [replanned]).rows)
@@ -552,7 +560,7 @@ async function runCommit(
       }
     }
 
-    const summary = summarizeOutcomes(prepared.parsed.rows, plan.rejected, finalPlans, failed)
+    const summary = summarizeOutcomes(prepared.parsed.rows, plan.rejected, finalPlans, failed, plan.rejectedNotes)
     const approvals = finalPlans.filter((entry) => !failed.has(entry.franchiseKey)).flatMap((entry) => entry.approvals)
     await getPool().query<ResultSetHeader>(
       `UPDATE renewal_book_imports
@@ -570,6 +578,7 @@ async function runCommit(
       missingColumns: prepared.parsed.missingColumns,
       thresholdPercent: prepared.options.thresholdPercent,
       counts: summary.counts,
+      summary: buildImportSummary(summary.rows),
       rows: summary.rows,
       approvals,
       failedFranchises: failed.size,
@@ -589,7 +598,7 @@ async function runCommit(
 // Executing a franchise's operations
 // ---------------------------------------------------------------------------
 
-type ExecutionContext = { userId: string; thresholdPercent: number }
+type ExecutionContext = { userId: string; thresholdPercent: number; canApprovePrices: boolean }
 
 async function executeOps(
   connection: PoolConnection,
@@ -657,7 +666,13 @@ async function executeOps(
           context.userId,
           context.thresholdPercent
         )
-        if (op.approve && result.approvalStatus === "pending") {
+        // The book's price is final: nothing the import sets is left pending.
+        if (result.approvalStatus === "pending") {
+          if (!context.canApprovePrices) {
+            throw new FranchiseConflictError(
+              "An imported price needs approval and you do not hold the Plan Catalog approve-override key. Ask someone who holds it to commit."
+            )
+          }
           await decideAssignmentOverride(result.assignmentId, "approved", context.userId, connection)
         }
         break
@@ -666,6 +681,11 @@ async function executeOps(
         await deactivateAssignment(op.assignmentId, connection)
         break
       case "approve_assignment":
+        if (!context.canApprovePrices) {
+          throw new FranchiseConflictError(
+            "An imported price waiting for approval needs the Plan Catalog approve-override key. Ask someone who holds it to commit."
+          )
+        }
         await decideAssignmentOverride(op.assignmentId, "approved", context.userId, connection)
         break
       case "create_contact": {
@@ -844,5 +864,10 @@ export async function getBookImportRun(runId: string, db: Queryable = getPool())
   const saved = parseJson<RowOutcome[]>(row.rows_json) ?? []
   // A run that stopped early has no tally, only the rows saved as each
   // franchise committed; count those so they can be shown.
-  return { ...run, counts: run.counts ?? (saved.length > 0 ? countSavedRows(saved) : null), rows: saved }
+  return {
+    ...run,
+    counts: run.counts ?? (saved.length > 0 ? countSavedRows(saved) : null),
+    rows: saved,
+    summary: buildImportSummary(saved),
+  }
 }

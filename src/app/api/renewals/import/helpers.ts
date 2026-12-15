@@ -2,7 +2,6 @@ import type { NextRequest } from "next/server"
 
 import { errorResponse } from "@/lib/api-errors"
 import { MAX_BOOK_BYTES } from "@/lib/renewal/book-import-parse"
-import { parseImportOptionsInput, type ImportOptionsInput } from "@/lib/renewal/book-import-plan"
 
 const ACCEPTED = /\.(xlsx|csv)$/i
 /** The multipart envelope and the options field, on top of the file itself. */
@@ -12,7 +11,6 @@ const MAX_BODY_BYTES = MAX_BOOK_BYTES + FORM_OVERHEAD_BYTES
 export type BookUpload = {
   fileName: string
   bytes: Buffer
-  options: ImportOptionsInput
   /** The dry run's file hash, sent back on commit. */
   sha256: string | null
 }
@@ -55,9 +53,10 @@ async function readCappedBody(request: NextRequest): Promise<Uint8Array<ArrayBuf
 }
 
 /**
- * Read the import form: the book (`file`), the plan choices (`options`, a
- * JSON string) and, on commit, the dry run's `sha256`. Returns a 400, 413 or
- * 422 response when any of it is unusable.
+ * Read the import form: the book (`file`) and, on commit, the dry run's
+ * `sha256`. There are no options: the Licence Plan cell names each row's
+ * plan and the book's price is final. Returns a 400 or 413 response when
+ * any of it is unusable.
  */
 export async function readBookUpload(request: NextRequest): Promise<BookUpload | Response> {
   const body = await readCappedBody(request)
@@ -83,27 +82,12 @@ export async function readBookUpload(request: NextRequest): Promise<BookUpload |
     return errorResponse(TOO_LARGE, 413)
   }
 
-  let rawOptions: unknown = {}
-  const optionsField = form.get("options")
-  if (typeof optionsField === "string" && optionsField.trim()) {
-    try {
-      rawOptions = JSON.parse(optionsField)
-    } catch {
-      return errorResponse("The import options are not readable.", 422)
-    }
-  }
-  const options = parseImportOptionsInput(rawOptions)
-  if (!options.ok) {
-    return errorResponse(options.message, 422)
-  }
-
   const shaField = form.get("sha256")
   const sha256 = typeof shaField === "string" && /^[0-9a-f]{64}$/.test(shaField) ? shaField : null
 
   return {
     fileName: file.name,
     bytes: Buffer.from(await file.arrayBuffer()),
-    options: options.value,
     sha256,
   }
 }

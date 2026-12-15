@@ -14,6 +14,7 @@ export type Plan = {
   id: string
   planCode: string
   planName: string
+  /** The plan's Licence: the book's name for it and the word printed on documents. Free text. */
   licensePlan: string
   priceAnnuallyMinor: number | null
   priceBiAnnuallyMinor: number | null
@@ -53,15 +54,6 @@ export type Assignment = {
 }
 
 export type FieldError = { field: string; message: string }
-
-export const LICENSE_PLANS = ["essential", "meal", "premium", "feast"] as const
-
-export const LICENSE_PLAN_LABELS: Record<string, string> = {
-  essential: "Essential",
-  meal: "Meal",
-  premium: "Premium",
-  feast: "Feast",
-}
 
 export const TERM_LABELS: Record<BillingTerm, string> = {
   annually: "1 year",

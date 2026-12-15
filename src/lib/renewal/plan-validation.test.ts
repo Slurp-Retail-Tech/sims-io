@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import {
+  normalizeLicence,
   overrideDirection,
   validateAssignmentInput,
   validatePlanInput,
@@ -64,15 +65,40 @@ test("rejects a plan pricing neither term", () => {
   assert.ok(errorFields(result).includes("priceAnnually"))
 })
 
-test("requires a code, a name and a licence tier", () => {
+test("requires a code, a name and a licence", () => {
   const result = validatePlanInput(
-    planInput({ planCode: "  ", planName: "", licensePlan: "gold" })
+    planInput({ planCode: "  ", planName: "", licensePlan: "   " })
   )
   assert.equal(result.ok, false)
   const fields = errorFields(result)
   assert.ok(fields.includes("planCode"))
   assert.ok(fields.includes("planName"))
   assert.ok(fields.includes("licensePlan"))
+})
+
+test("accepts any licence, stored trimmed and as entered", () => {
+  for (const licence of ["ESSENTIAL", "meal", "PLUS", "SNACK", "2ND CENTRAL", "Gold"]) {
+    const result = validatePlanInput(planInput({ licensePlan: `  ${licence} ` }))
+    assert.equal(result.ok, true, licence)
+    if (result.ok) assert.equal(result.value.licensePlan, licence)
+  }
+})
+
+test("refuses a licence over 40 characters, or with no letter or number", () => {
+  assert.equal(validatePlanInput(planInput({ licensePlan: "A".repeat(40) })).ok, true)
+  const long = validatePlanInput(planInput({ licensePlan: "A".repeat(41) }))
+  assert.deepEqual(errorFields(long), ["licensePlan"])
+  const punctuation = validatePlanInput(planInput({ licensePlan: "--" }))
+  assert.deepEqual(errorFields(punctuation), ["licensePlan"])
+  assert.equal(validatePlanInput(planInput({ licensePlan: 7 })).ok, false)
+})
+
+test("licences compare ignoring case, spaces and punctuation", () => {
+  assert.equal(normalizeLicence("2ND CENTRAL"), "2ndcentral")
+  assert.equal(normalizeLicence("2nd-Central"), "2ndcentral")
+  assert.equal(normalizeLicence("2ndcentral"), "2ndcentral")
+  assert.equal(normalizeLicence(" Plus "), normalizeLicence("PLUS"))
+  assert.notEqual(normalizeLicence("PLUS"), normalizeLicence("PREMIUM"))
 })
 
 test("rejects a plan code that would not survive a URL or an export", () => {

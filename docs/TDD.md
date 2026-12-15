@@ -2050,6 +2050,52 @@ It ships switched off (`dispatch_enabled`).
 - **Payer documents stay on SMTP** (`post-payment.ts`), not Respond.io: a
   deliberate deviation from PRD 4.15 (AC22), held by the same kill switch.
 
+## Plan catalog: licences
+
+A plan's **Licence** (`subscription_plans.license_plan`) is free text since
+4.50.0. Migration 049 changes the column from
+`ENUM('essential','meal','premium','feast')` to `VARCHAR(40) NOT NULL`,
+keeping every stored value; it runs only while the column is still an enum,
+so a re-run is a no-op. Invoice item snapshots
+(`renewal_invoice_items.license_plan`) were already `VARCHAR(40)`; no other
+column held the tier.
+
+- **What it is.** The name the renewal book uses for the plan (ESSENTIAL,
+  MEAL, PREMIUM, FEAST, PLUS, SNACK, 2ND CENTRAL, or any new one) and the
+  word printed on its documents. Several plans may share a licence (two PLUS
+  plans at RM 2,000 and RM 2,200); `plan_code` stays the unique key.
+- **Validation** (`plan-validation.ts`). Required, trimmed, 1-40 characters,
+  with at least one letter or digit; stored as entered. Licences are compared
+  normalised (`normalizeLicence`: lowercase letters and digits only), so
+  "2ND CENTRAL", "2nd-Central" and "2ndcentral" are one licence. There is no
+  fixed list of tiers anywhere in the code.
+- **Plan Catalog.** The plan dialog has a "Licence" text field that suggests
+  the catalog's existing licences (a `datalist`); the list shows "Licence
+  X" under each plan and its search matches licences; the plan page shows it
+  under the title.
+- **Documents.** Each line prints `(RN) SLURP! <LICENCE> LICENSE RENEWAL
+  (<TERM>)`, upper-cased. The heading names the licence when every line
+  shares it and falls back to `SLURP! LICENSE RENEWAL` when lines differ
+  (`buildDocTitle`), on the proforma, tax invoice, receipt, PDF and Bukku
+  export alike.
+- **A 2nd Central on its franchise's document.** A 2nd Central is its own
+  outlet (its own OID) on a 2ND CENTRAL plan. Whether it shares the main
+  licence's document is the existing grouping rule, unchanged
+  (`second-central-invoice.test.ts`):
+  - Nightly cycle: one document per franchise and `valid_until_date` only
+    when `renewal_franchise_settings.group_invoice_enabled = 1` (default 0),
+    split again by term. With grouping on, the same expiry and the same term,
+    the main licence (MEAL, RM 1,200) and the 2nd Central (RM 600) go on one
+    proforma with two lines, each with its own licence, headed `SLURP!
+    LICENSE RENEWAL`. With grouping off (the default), a different expiry
+    date, a different term (the 2ND CENTRAL plan prices only a year), or the
+    2nd Central on hold, reseller-billed or blocked in Actions Required, they
+    are separate documents. The renewal book import does not switch grouping
+    on.
+  - Manual renewal: staff who tick both outlets get one document whatever
+    the grouping switch, provided both share the expiry date and price on the
+    chosen term.
+
 ## Renewal book import
 
 **Renewal → Import** (`/renewal-retention/import`) loads the renewal book (the
@@ -2061,7 +2107,7 @@ what SIMS lacks or takes an outlet out of billing; anything a person set in
 SIMS wins, and every disagreement is reported on its row.
 
 - **Layers.** `book-import-parse.ts` (pure, tested) reads the workbook, finds
-  the header row and parses dates, prices, terms, tiers, flags, people and
+  the header row and parses dates, prices, terms, licences, flags, people and
   billing details. `book-import-plan.ts` (pure, tested) diffs each franchise
   against a snapshot of SIMS and returns the operations plus a per-row
   outcome. `book-import-apply.ts` (pure, tested) builds the outlet and profile
@@ -2089,6 +2135,11 @@ SIMS wins, and every disagreement is reported on its row.
   form (`2.02001E+11`, Excel's General format for 12 digits), a registration
   number stored as a number with fewer than 12 digits, or a mobile stored as
   a number without its leading 0 is a row warning and is not written.
+  One exception (4.50.0): a Registration / ID No cell stored as a whole
+  number of exactly 12 digits starting 19 or 20 (an SSM year) is read as that
+  number's digits, whatever it displays (`ssmNumberDigits`). A spreadsheet
+  holds such a number exactly; only its display is shortened. Exponent text
+  typed into a cell, and every other identifier column, keep the warning.
 - **Expiry is never written.** A row whose Expiry Date differs from
   `valid_until_date`, or whose outlet has none, is reported (*Expiry differs*).
   If the end of the Renewal Date range differs from Expiry Date, that is a
@@ -2098,8 +2149,22 @@ SIMS wins, and every disagreement is reported on its row.
     is allowed). A decimal comma (`12,00`, `1.234,50`) or anything else is a
     row error, because reading a decimal comma as thousands multiplies the
     price by a hundred.
-  - Licence Plan (essential/meal/premium/feast) picks the plan chosen for
-    that tier on the form. Blank or unknown tiers use the form's default plan.
+  - Licence Plan names the plan (`resolveLicencePlan`). There are no plan
+    choices on the form. The cell is compared with each active plan's
+    Licence ignoring case, spaces and punctuation (`normalizeLicence`:
+    "2ND CENTRAL", "2nd-Central" and "2ndcentral" are one licence).
+    - One plan: it is used, whatever the book's price.
+    - Several plans (the two PLUS plans): only plans with a price for the
+      row's term count. The one at the book's price is used, else the one
+      whose price is closest to it; a tie goes to the lowest plan code. The
+      row warns which plan was taken when none was exact.
+    - No plan has the licence, the cell is blank, or none of a licence's
+      plans prices the term: the row gets no plan and is listed under
+      "Fix before commit". Its contacts, billing profile and flags still
+      import. One plan without the term's price is refused as before.
+  - The book's price is final. It is the catalog price when it equals the
+    plan's price for the term, otherwise an agreed price
+    (`override_price_*`) at the book's price.
   - Payment Plan: ANNUALLY maps to `annually`; BI-ANNUALLY, HALF YEARLY and
     6 MONTHS map to `bi_annually`; any other value is a row error.
   - Every assignment the import makes, catalog price included, carries the
@@ -2116,21 +2181,45 @@ SIMS wins, and every disagreement is reported on its row.
     the import's own, or the same price. Otherwise it is per outlet. A
     franchise price ends only the outlet assignments an earlier import made.
   - Writes go through `createAssignmentOn`, so the usual supersede, lock and
-    approval rules apply. Over-threshold overrides are created `pending`.
-- **Approving imported prices.** The commit option needs the approve-override
-  key. The dry run lists every price it would approve (`approvals`: outlet or
-  whole franchise, plan, term, catalog, agreed, variance), and the commit
-  confirmation shows that list. Each item's key binds the file's SHA-256,
-  franchise, scope, plan, term and price. Commit sends back the reviewed keys;
-  only those are approved, and any other price stays pending with a warning.
-  Commit with the option ticked but no key list is refused (400). The
-  committer is recorded as approver.
+    approval rules apply.
+- **Approving imported prices (4.50.0).** Committing approves every imported
+  price; nothing the import sets is left `pending`. An override over the
+  variance threshold is created and approved in the same transaction
+  (`decideAssignmentOverride`, the committer as approver, the reason kept as
+  "Imported from renewal book <date>"), and a matching pending assignment an
+  earlier import made is approved. A pending price a person set, and one
+  rejected in SIMS, are left as they are and reported. The report's
+  `approvals` lists the prices over the threshold. A book with any is refused
+  (403, `BookImportApprovalError`, rule in `priceApprovalRefusal`) unless the
+  committer holds the approve-override key, so the dry run says so and
+  Commit is disabled for them. The per-franchise re-plan checks again, and
+  executing a create that comes back pending without the key rolls that
+  franchise back. The form has no options: no "approve imported prices" box
+  and no approval-key list; the dry-run and commit requests carry the file
+  and, on commit, the dry run's SHA-256.
+- **Report summary.** The dry-run and commit reports open with
+  `summary` (`buildImportSummary`), built from each row outcome's `notes`, so
+  a saved run shows it too (runs saved before 4.50.0 have no notes):
+  - *Fix before commit*: a licence with no plan (per licence, with its
+    rows), blank licence, a plan without the term's price, duplicate
+    FID:OID, blank OID, FID or outlet not in SIMS, other row errors, no
+    renewal PIC email, no price.
+  - *Will change*: plans and prices, contacts and PICs, billing profiles,
+    outlets switched off, put on hold or moved to reseller billing, ship-to.
+  - *For information*: agreed prices off the catalog (plan, catalog, book
+    price, variance, over-threshold flag), expiry differs, SIMS values kept
+    over the book (price, rejected or pending price, PIC, billing profile,
+    on/off or hold, reseller), and unknown statuses.
+
+  Each heading lists its rows by row number and FID:OID; the row table with
+  its filters stays below.
 - **Branch and Status.** One way only: the import takes an outlet out of
   billing, never puts it back.
   - Branch containing RESELLER: `billed_by = 'reseller'`, with
     `reseller_name`, only from `slurp`. A different reseller name, or a SIMS
     reseller outlet whose Branch names none, is reported.
-  - Closed, Switched System, Discontinued, MIA and Branch PLUS WITHDRAWN:
+  - Closed, Switched System, Discontinued, MIA, TERMINATED and Branch PLUS
+    WITHDRAWN (reason e.g. "Status TERMINATED"):
     `is_active = 0` with `activity_set_by = 'staff'` (migration 046), so the
     POS sync does not switch it back on. An outlet staff pinned on
     (`is_active = 1`, `activity_set_by = 'staff'`) is kept on and reported.
@@ -2138,7 +2227,8 @@ SIMS wins, and every disagreement is reported on its row.
   - ACTIVE, ALMOST EXPIRY, Account Renewed or blank change nothing. ACTIVE
     (or the other two) against an outlet SIMS has off or on hold is reported:
     "Off in SIMS, active in the book: switch it on by hand if that is right."
-  - An unknown status changes nothing and is reported as a warning.
+  - An unknown status (including EXPIRED and INACTIVE) changes nothing and is
+    reported as a warning and under *For information*.
 - **Audit.** Every flag the import changes writes a
   `renewal_subscription_events` row through `recordSwitchEvent` (migration
   046), with the importing user as actor and `source: "renewal_book_import"`
@@ -2171,6 +2261,12 @@ SIMS wins, and every disagreement is reported on its row.
   - A manual, Bukku-linked or confirmed profile is never overwritten: only
     its empty fields are filled (`CASE WHEN col IS NULL OR col = ''`), and
     every field where the book differs is reported.
+  - The billing address is compared as words (`address-compare.ts`): case,
+    spacing and punctuation are ignored, and the town (`billing_city`),
+    postcode, state (any usual spelling, e.g. Penang / Pulau Pinang, WP Kuala
+    Lumpur) and "Malaysia" the profile holds in their own fields are dropped
+    from the end of either address. Only a difference left after that is
+    reported. A town the profile does not hold is still a difference.
   - A blank in the book never clears a stored value. When an FID's rows
     disagree, the profile is skipped and reported.
   - Open documents are refreshed (`refreshOpenDocuments`).
@@ -2203,7 +2299,9 @@ SIMS wins, and every disagreement is reported on its row.
   - Page, dry run and past runs: `plans/manage`.
   - Commit: `plans/manage`, `billing-profiles/manage`,
     `subscriptions/manage` and `/contacts`.
-  - Approving prices: the commit keys plus `plans/approve-override`.
+  - Committing a book with any agreed price over the variance threshold
+    (which the commit approves): the commit keys plus
+    `plans/approve-override`.
   - The rules are in `book-import-access.ts` and tested.
 - **Schema.** Migration 045 adds `renewal_book_imports` and
   `outlet_subscriptions.ship_to_address`, and widens
@@ -2211,7 +2309,8 @@ SIMS wins, and every disagreement is reported on its row.
   046 adds `activity_set_by` and `renewal_subscription_events`, which the
   import writes. `schema.sql` is not changed, because it is the snapshot at
   migration 025. As with migrations 030–046, these tables reach a fresh
-  database through the migrations.
+  database through the migrations. Migration 049 makes the plan's licence
+  free text (see "Plan catalog: licences").
 
 ## Milestones
 

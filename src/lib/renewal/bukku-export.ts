@@ -42,7 +42,7 @@ export type ExportableLine = {
   outletName: string | null
   outletId: string
   planName: string | null
-  /** The line's licence plan (essential, premium, ...), which the PDF heading names. */
+  /** The line's licence (e.g. ESSENTIAL, 2ND CENTRAL: free text since 4.50.0), which the PDF heading names. */
   licensePlan?: string | null
   /** The franchise's brand name the heading prints; see `exportFactsFor`. */
   franchiseName?: string | null

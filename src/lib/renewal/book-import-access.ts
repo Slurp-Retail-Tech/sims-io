@@ -13,8 +13,11 @@
  *   (renewal PICs and the outlet's billing flags) and Contacts (creating
  *   contacts). The last two together are exactly what designating a renewal
  *   PIC needs (`designation-access.ts`).
- * - Approving imported prices on commit: the approve-override key as well.
- *   The approver recorded is the person committing.
+ * - Committing a book with any agreed price over the variance threshold:
+ *   the approve-override key as well. The book's price is final, so a
+ *   commit approves every imported price, the committer recorded as
+ *   approver; without the key such a book is refused, never committed with
+ *   prices left pending (`priceApprovalRefusal`).
  *
  * `evaluateApiAccess` ORs the paths it is given, so the AND is spelled out.
  * Pure, so the matrix is unit-tested.
@@ -39,6 +42,7 @@ export type ImportAccess = {
   canCommit: boolean
   /** The keys a person lacks for commit, by their User Management label. */
   missingForCommit: string[]
+  /** May commit a book whose prices over the variance threshold the commit approves. */
   canApprovePrices: boolean
 }
 
@@ -55,4 +59,16 @@ export function evaluateImportAccess(user: Pick<ApiAuthUser, "role" | "pageAcces
     missingForCommit,
     canApprovePrices: canCommit && holds(user, PLANS_APPROVE_KEY),
   }
+}
+
+/**
+ * Why this person cannot commit a book with `overThreshold` agreed prices
+ * over the variance threshold, or null when they can. Committing approves
+ * them in the committer's name, so it needs the approve-override key.
+ */
+export function priceApprovalRefusal(overThreshold: number, access: Pick<ImportAccess, "canApprovePrices">): string | null {
+  if (overThreshold === 0 || access.canApprovePrices) {
+    return null
+  }
+  return `This book has ${overThreshold} agreed ${overThreshold === 1 ? "price" : "prices"} over the variance threshold. Committing approves them, which needs the Plan Catalog approve-override key. Ask someone who holds it to commit.`
 }

@@ -191,9 +191,9 @@ export async function listPlans(
     conditions.push("p.is_active = 1")
   }
   if (options.search?.trim()) {
-    conditions.push("(p.plan_code LIKE ? OR p.plan_name LIKE ?)")
+    conditions.push("(p.plan_code LIKE ? OR p.plan_name LIKE ? OR p.license_plan LIKE ?)")
     const like = `%${options.search.trim()}%`
-    values.push(like, like)
+    values.push(like, like, like)
   }
 
   const [rows] = await db.query<PlanRow[]>(
