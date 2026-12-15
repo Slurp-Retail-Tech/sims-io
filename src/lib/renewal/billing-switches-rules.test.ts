@@ -3,6 +3,8 @@ import test from "node:test"
 
 import {
   describeSwitchEvent,
+  switchEventPayload,
+  switchHistorySummary,
   groupInvoiceEvent,
   outletSwitchEvents,
   validateOutletSwitchPatch,
@@ -104,4 +106,15 @@ test("describes each event in plain words for the history list", () => {
   assert.equal(describeSwitchEvent("billing_hold_changed", { billingHold: true, holdReason: "Disputed" }), "Put on billing hold: Disputed")
   assert.equal(describeSwitchEvent("billed_by_changed", { billedBy: "reseller", resellerName: "Acme" }), "Billed by reseller Acme")
   assert.equal(describeSwitchEvent("group_invoice_changed", { groupInvoiceEnabled: true }), "Grouped invoice switched on")
+})
+
+test("a switch event keeps the bulk writer's reason, and the history shows it", () => {
+  const off = { eventType: "outlet_active_changed" as const, from: { isActive: true }, to: { isActive: false }, reason: "Status TERMINATED" }
+  const payload = switchEventPayload(off, "renewal_book_import")
+  assert.deepEqual(payload, { from: { isActive: true }, to: { isActive: false }, source: "renewal_book_import", reason: "Status TERMINATED" })
+  assert.equal(switchHistorySummary("outlet_active_changed", payload), "Switched off for renewals (Status TERMINATED) (renewal book import)")
+  // A person's change carries neither.
+  const manual = switchEventPayload({ eventType: "outlet_active_changed", from: { isActive: true }, to: { isActive: false } })
+  assert.deepEqual(manual, { from: { isActive: true }, to: { isActive: false } })
+  assert.equal(switchHistorySummary("outlet_active_changed", manual), "Switched off for renewals")
 })

@@ -14,17 +14,9 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
 
 import { minorToInput } from "./format"
-import { LICENSE_PLANS, LICENSE_PLAN_LABELS } from "./types"
 import type { FieldError, Plan } from "./types"
 
 type PlanDialogProps = {
@@ -32,7 +24,24 @@ type PlanDialogProps = {
   onOpenChange: (open: boolean) => void
   /** Null when creating. */
   plan: Plan | null
+  /**
+   * Licences already in the catalog, offered as suggestions. When omitted the
+   * dialog reads them from the catalog itself when it opens.
+   */
+  licenceSuggestions?: string[]
   onSaved: () => void
+}
+
+/** Distinct licences, compared case-insensitively, first spelling kept, sorted. */
+function distinctLicences(values: readonly string[]): string[] {
+  const seen = new Map<string, string>()
+  for (const value of values) {
+    const trimmed = value.trim()
+    // The import's comparison (`normalizeLicence`): letters and digits of any script.
+    const key = trimmed.normalize("NFKC").toLowerCase().normalize("NFKC").replace(/[^\p{L}\p{N}]/gu, "")
+    if (key && !seen.has(key)) seen.set(key, trimmed)
+  }
+  return [...seen.values()].sort((left, right) => left.localeCompare(right))
 }
 
 type FormState = {
@@ -49,7 +58,7 @@ function emptyForm(): FormState {
   return {
     planCode: "",
     planName: "",
-    licensePlan: "essential",
+    licensePlan: "",
     priceAnnually: "",
     priceBiAnnually: "",
     description: "",
@@ -80,9 +89,11 @@ export function PlanDialog({
   open,
   onOpenChange,
   plan,
+  licenceSuggestions,
   onSaved,
 }: PlanDialogProps) {
   const [form, setForm] = React.useState<FormState>(emptyForm)
+  const [fetchedLicences, setFetchedLicences] = React.useState<string[]>([])
   const [errors, setErrors] = React.useState<FieldError[]>([])
   const [generalError, setGeneralError] = React.useState<string | null>(null)
   const [saving, setSaving] = React.useState(false)
@@ -96,6 +107,29 @@ export function PlanDialog({
       setGeneralError(null)
     }
   }, [open, plan])
+
+  // Suggestions are a convenience: when the caller has no catalog to hand,
+  // read it once per opening, and show none if that fails.
+  React.useEffect(() => {
+    if (!open || licenceSuggestions) return
+    let cancelled = false
+    fetch("/api/renewals/plans?includeInactive=true", { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((payload: { plans?: Array<{ licensePlan: string }> } | null) => {
+        if (!cancelled && payload?.plans) {
+          setFetchedLicences(payload.plans.map((entry) => entry.licensePlan))
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [open, licenceSuggestions])
+
+  const licences = React.useMemo(
+    () => distinctLicences(licenceSuggestions ?? fetchedLicences),
+    [licenceSuggestions, fetchedLicences]
+  )
 
   const errorFor = (field: string) =>
     errors.find((error) => error.field === field)?.message ?? null
@@ -190,26 +224,40 @@ export function PlanDialog({
               </div>
 
               <div className="grid gap-2">
-                <Label htmlFor="licensePlan">Licence tier</Label>
-                <Select
+                <Label htmlFor="licensePlan">Licence</Label>
+                <Input
+                  id="licensePlan"
+                  list="plan-licence-suggestions"
                   value={form.licensePlan}
-                  onValueChange={(value) =>
-                    setForm((current) => ({ ...current, licensePlan: value }))
+                  maxLength={40}
+                  onChange={(event) =>
+                    setForm((current) => ({
+                      ...current,
+                      licensePlan: event.target.value,
+                    }))
                   }
-                >
-                  <SelectTrigger id="licensePlan">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {LICENSE_PLANS.map((tier) => (
-                      <SelectItem key={tier} value={tier}>
-                        {LICENSE_PLAN_LABELS[tier]}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                  placeholder="PREMIUM"
+                  autoComplete="off"
+                  aria-invalid={Boolean(errorFor("licensePlan"))}
+                  aria-describedby="licensePlan-help"
+                />
+                <datalist id="plan-licence-suggestions">
+                  {licences.map((licence) => (
+                    <option key={licence} value={licence} />
+                  ))}
+                </datalist>
+                {errorFor("licensePlan") ? (
+                  <p className="text-destructive text-xs">{errorFor("licensePlan")}</p>
+                ) : null}
               </div>
             </div>
+
+            <p id="licensePlan-help" className="text-muted-foreground -mt-2 text-xs">
+              The licence is the renewal book&apos;s Licence Plan for this plan and
+              is printed on its documents as &ldquo;SLURP! &lt;LICENCE&gt; LICENSE
+              RENEWAL&rdquo;. Plans may share a licence (e.g. two PLUS plans at
+              different prices); the import picks the one whose price matches.
+            </p>
 
             <div className="grid gap-2">
               <Label htmlFor="planName">Plan name</Label>

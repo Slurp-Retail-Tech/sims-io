@@ -11,12 +11,13 @@ import getPool, { withTransaction, type Queryable } from "../db.ts"
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise"
 
 import {
-  describeSwitchEvent,
   groupInvoiceEvent,
   outletSwitchEvents,
   validateOutletSwitchPatch,
+  switchEventPayload,
+  switchHistorySummary,
 } from "./billing-switches-rules.ts"
-import type { OutletSwitches, SwitchEvent, SwitchFieldError } from "./billing-switches-rules.ts"
+import type { OutletSwitches, SwitchEvent, SwitchEventPayload, SwitchFieldError } from "./billing-switches-rules.ts"
 import { isPosStatusClosed, type ActivitySetBy } from "./subscription-sync.ts"
 import { loadRenewalSettings } from "./settings.ts"
 
@@ -132,9 +133,7 @@ export async function loadFranchiseSwitches(
         id: String(row.id),
         outletId: (row.outlet_id as string | null) ?? null,
         eventType: String(row.event_type),
-        summary:
-          describeSwitchEvent(String(row.event_type), payload.to ?? {}, payload.from ?? {}) +
-          (payload.source === "renewal_book_import" ? " (renewal book import)" : ""),
+        summary: switchHistorySummary(String(row.event_type), payload),
         actorName: (row.actor_name as string | null) ?? null,
         createdAt: String(row.created_at),
       }
@@ -252,7 +251,7 @@ export async function recordSwitchEvent(
   userId: string | null,
   source?: string
 ): Promise<void> {
-  const payload = source ? { from: event.from, to: event.to, source } : { from: event.from, to: event.to }
+  const payload = switchEventPayload(event, source)
   await connection.query<ResultSetHeader>(
     `INSERT INTO renewal_subscription_events (franchise_id, outlet_id, event_type, actor_user_id, payload_json)
      VALUES (?, ?, ?, ?, ?)`,
@@ -260,7 +259,7 @@ export async function recordSwitchEvent(
   )
 }
 
-function parsePayload(value: unknown): { from?: Record<string, unknown>; to?: Record<string, unknown>; source?: string } {
+function parsePayload(value: unknown): SwitchEventPayload {
   let raw = value
   if (typeof raw === "string") {
     try {
@@ -269,5 +268,5 @@ function parsePayload(value: unknown): { from?: Record<string, unknown>; to?: Re
       return {}
     }
   }
-  return raw && typeof raw === "object" ? (raw as { from?: Record<string, unknown>; to?: Record<string, unknown>; source?: string }) : {}
+  return raw && typeof raw === "object" ? (raw as SwitchEventPayload) : {}
 }

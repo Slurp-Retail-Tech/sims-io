@@ -21,7 +21,7 @@ import { AssignmentDialog, type AssignmentSaved } from "../assignment-dialog"
 import { formatMinor } from "../format"
 import { PlanDialog } from "../plan-dialog"
 import { describeOverride, scopeLabel } from "../plan-catalog-view"
-import { LICENSE_PLAN_LABELS, TERM_LABELS } from "../types"
+import { TERM_LABELS } from "../types"
 import type { Assignment, Plan } from "../types"
 
 type PlanDetailViewProps = {
@@ -185,7 +185,7 @@ export function PlanDetailView({ planId, canManage }: PlanDetailViewProps) {
         </div>
         <p className="text-muted-foreground mt-1.5 text-sm">
           {plan.description ? `${plan.description} · ` : ""}
-          {LICENSE_PLAN_LABELS[plan.licensePlan] ?? plan.licensePlan} tier · Updated{" "}
+          Licence {plan.licensePlan.toUpperCase()} · Updated{" "}
           {formatUpdatedDate(plan.updatedAt)}
         </p>
       </div>

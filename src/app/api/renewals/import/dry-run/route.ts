@@ -30,7 +30,7 @@ async function handlePost(request: NextRequest): Promise<Response> {
   }
 
   try {
-    const report = await dryRunBookImport(upload.fileName, upload.bytes, upload.options)
+    const report = await dryRunBookImport(upload.fileName, upload.bytes)
     return NextResponse.json({ report })
   } catch (error) {
     if (error instanceof BookFileError) {

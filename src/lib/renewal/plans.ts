@@ -191,9 +191,9 @@ export async function listPlans(
     conditions.push("p.is_active = 1")
   }
   if (options.search?.trim()) {
-    conditions.push("(p.plan_code LIKE ? OR p.plan_name LIKE ?)")
+    conditions.push("(p.plan_code LIKE ? OR p.plan_name LIKE ? OR p.license_plan LIKE ?)")
     const like = `%${options.search.trim()}%`
-    values.push(like, like)
+    values.push(like, like, like)
   }
 
   const [rows] = await db.query<PlanRow[]>(
@@ -401,7 +401,9 @@ export async function createAssignmentOn(
   connection: PoolConnection,
   input: NormalizedAssignmentInput,
   createdByUserId: string,
-  thresholdPercent: number
+  thresholdPercent: number,
+  /** The renewal book import run creating it (migration 049); null for a person's. */
+  importRunId: string | null = null
 ): Promise<AssignmentWriteResult> {
   await lockFranchise(connection, input.franchiseId)
 
@@ -452,10 +454,10 @@ export async function createAssignmentOn(
   const [result] = await connection.query<ResultSetHeader>(
     `INSERT INTO subscription_plan_assignments
        (plan_id, scope, franchise_id, outlet_id, override_price_annually,
-        override_price_bi_annually, override_reason, override_direction,
+        override_price_bi_annually, override_reason, import_run_id, override_direction,
         default_billing_plan, approval_status, effective_from, is_active,
         created_by_user_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), 1, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), 1, ?)`,
     [
       input.planId,
       input.scope,
@@ -464,6 +466,7 @@ export async function createAssignmentOn(
       toDecimal(input.overridePriceAnnuallyMinor),
       toDecimal(input.overridePriceBiAnnuallyMinor),
       input.overrideReason,
+      importRunId,
       direction,
       input.defaultBillingPlan,
       approvalStatus,
@@ -520,6 +523,30 @@ export async function decideAssignmentOverride(
         SET approval_status = ?, approved_by_user_id = ?, approved_at = NOW(3)
       WHERE id = ? AND approval_status = 'pending' AND deleted_at IS NULL`,
     [decision, approvedByUserId, assignmentId]
+  )
+  return result.affectedRows > 0
+}
+
+/**
+ * Approve an assignment the renewal book import made, from the status the
+ * import planned on: `pending`, or `not_required` when the catalog or the
+ * threshold has since moved its price over the threshold, which blocks it at
+ * invoicing until someone approves it. False when the row is no longer
+ * live, no longer the import's, or no longer in that status (someone decided
+ * first); the caller rolls back.
+ */
+export async function approveImportedAssignment(
+  assignmentId: string,
+  fromStatus: "pending" | "not_required",
+  approvedByUserId: string,
+  db: Queryable = getPool()
+): Promise<boolean> {
+  const [result] = await db.query<ResultSetHeader>(
+    `UPDATE subscription_plan_assignments
+        SET approval_status = 'approved', approved_by_user_id = ?, approved_at = NOW(3)
+      WHERE id = ? AND approval_status = ? AND import_run_id IS NOT NULL
+        AND is_active = 1 AND deleted_at IS NULL`,
+    [approvedByUserId, assignmentId, fromStatus]
   )
   return result.affectedRows > 0
 }

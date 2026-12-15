@@ -19,8 +19,6 @@ import * as XLSX from "xlsx"
 import { isUsableEmail, toE164 } from "./pic-resolution.ts"
 import { parseAmountToMinor } from "./money.ts"
 import type { BillingTerm } from "./plan-resolution.ts"
-import { LICENSE_PLANS } from "./plan-validation.ts"
-import type { LicensePlan } from "./plan-validation.ts"
 
 /** A problem with the file itself (no header, no rows), shown to the person as is. */
 export class BookFileError extends Error {}
@@ -190,12 +188,16 @@ export type ParsedBookRow = {
   /** `YYYY-MM-DD`, or null when blank or unreadable. */
   expiryDate: string | null
   term: BillingTerm | null
-  /** A SIMS licence tier, or null when blank or unknown. */
-  tier: LicensePlan | null
-  /** The Licence Plan cell when it is not a SIMS tier, e.g. "Snack". */
-  unknownTier: string | null
+  /**
+   * The Licence Plan cell as written (trimmed, spaces collapsed), e.g.
+   * "PREMIUM" or "2ND CENTRAL"; null when blank. The planner finds the plan
+   * whose Licence matches it (see `resolveLicencePlan`).
+   */
+  licence: string | null
   priceMinor: number | null
   flags: BookFlags
+  /** The Status cell when the import does not know it (e.g. "Others"); reported, nothing changes. */
+  unknownStatus: string | null
   people: BookPerson[]
   billing: BookBilling
   shipToAddress: string | null
@@ -417,19 +419,18 @@ export function parsePaymentPlan(value: unknown): BillingTerm | null {
   return null
 }
 
-/** A SIMS tier from the Licence Plan cell, case-insensitively. */
-export function parseLicencePlan(value: unknown): { tier: LicensePlan | null; unknown: string | null } {
-  const text = cellText(value)
-  if (!text) {
-    return { tier: null, unknown: null }
-  }
-  const lower = text.toLowerCase()
-  const tier = (LICENSE_PLANS as readonly string[]).includes(lower) ? (lower as LicensePlan) : null
-  return tier ? { tier, unknown: null } : { tier: null, unknown: text }
+/**
+ * The Licence Plan cell as written, trimmed with its spaces collapsed, or
+ * null when blank. Any value is kept: which plan it means is decided against
+ * the catalog's licences when planning, so a new licence needs only a plan.
+ */
+export function parseLicencePlan(value: unknown): string | null {
+  const text = cellText(value).replace(/\s+/g, " ")
+  return text ? text.slice(0, 120) : null
 }
 
 const ACTIVE_STATUSES = new Set(["ACTIVE", "ALMOST EXPIRY", "ACCOUNT RENEWED"])
-const OFF_STATUSES = new Set(["CLOSED", "SWITCHED SYSTEM", "DISCONTINUED", "MIA"])
+const OFF_STATUSES = new Set(["CLOSED", "SWITCHED SYSTEM", "DISCONTINUED", "MIA", "TERMINATED"])
 
 /**
  * Branch and Status as billing flags. The import only takes outlets out of
@@ -437,14 +438,18 @@ const OFF_STATUSES = new Set(["CLOSED", "SWITCHED SYSTEM", "DISCONTINUED", "MIA"
  *
  * - Branch with RESELLER: the reseller bills the merchant, so SIMS must not.
  * - Branch PLUS WITHDRAWN, and Status Closed / Switched System /
- *   Discontinued / MIA: switch the outlet off for renewals.
+ *   Discontinued / MIA / Terminated: switch the outlet off for renewals.
+ *   EXPIRED and INACTIVE are not in this list: they are reported only.
  * - Status Freeze (Freeze Acc/Temp Closed): a billing hold with the book's
  *   reason, so the outlet stays in view.
  * - Status ACTIVE, ALMOST EXPIRY, Account Renewed or blank: no change. The
  *   planner reports an outlet SIMS has off or on hold.
  * - Any other status (e.g. "Others"): no change, with a warning.
  */
-export function parseBookFlags(branchValue: unknown, statusValue: unknown): { flags: BookFlags; warning: string | null } {
+export function parseBookFlags(
+  branchValue: unknown,
+  statusValue: unknown
+): { flags: BookFlags; warning: string | null; unknownStatus?: string } {
   const branch = cellText(branchValue).replace(/\s+/g, " ")
   const branchKey = branch.toUpperCase()
   const statusText = cellText(statusValue).replace(/\s+/g, " ")
@@ -472,6 +477,7 @@ export function parseBookFlags(branchValue: unknown, statusValue: unknown): { fl
   return {
     flags,
     warning: `Status "${statusText}" is not one the import knows, so the outlet was left as SIMS has it.`,
+    unknownStatus: statusText,
   }
 }
 
@@ -552,6 +558,27 @@ export function isScientificNotation(value: string): boolean {
 /** Digits a new-format SSM number or a MyKad number has. */
 const REGISTRATION_DIGITS = 12
 
+export type IdentifierOptions = {
+  /** Digits a whole value has; a stored number with fewer has lost leading zeros. */
+  expectedDigits?: number
+  /**
+   * Registration / ID No only: a cell stored as a whole number with exactly
+   * twelve digits starting 19 or 20 (an SSM year) is that number's digits,
+   * whatever the spreadsheet displays. A spreadsheet holds such a number
+   * exactly; only its display (`2.02001E+11`) is shortened.
+   */
+  acceptSsmNumber?: boolean
+}
+
+/** A whole number of twelve digits starting with an SSM year (19xx or 20xx), as its digits. */
+export function ssmNumberDigits(value: unknown): string | null {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    return null
+  }
+  const digits = value.toFixed(0)
+  return /^(19|20)\d{10}$/.test(digits) ? digits : null
+}
+
 /**
  * An identifier column (registration, old registration, TIN, SST) read as the
  * spreadsheet displays it, or null with a warning when the spreadsheet has
@@ -559,14 +586,21 @@ const REGISTRATION_DIGITS = 12
  * A registration number stored as a number with fewer than twelve digits has
  * lost its leading zeros (a MyKad number born in the 2000s starts with 0).
  * A damaged value is never written: a wrong SSM on an invoice is worse than
- * none.
+ * none. The one exception is `acceptSsmNumber` (see `IdentifierOptions`):
+ * the cell's stored number, not its display, is read, and it is exact.
  */
 export function readIdentifier(
   label: string,
   value: unknown,
   displayed: string | null,
-  options: { expectedDigits?: number } = {}
+  options: IdentifierOptions = {}
 ): { value: string | null; warning: string | null } {
+  if (options.acceptSsmNumber) {
+    const digits = ssmNumberDigits(value)
+    if (digits) {
+      return { value: digits, warning: null }
+    }
+  }
   const stored = typeof value === "number"
   const text = cleanIdentifier(stored ? (displayed ?? cellText(value)) : value)
   if (!text) {
@@ -790,7 +824,7 @@ function parseRow(
   const price = parseBookPrice(get("price"))
   if ("error" in price) errors.push(price.error)
 
-  const { flags, warning: flagWarning } = parseBookFlags(get("branch"), get("status"))
+  const { flags, warning: flagWarning, unknownStatus } = parseBookFlags(get("branch"), get("status"))
   if (flagWarning) warnings.push(flagWarning)
 
   const people: BookPerson[] = []
@@ -804,12 +838,12 @@ function parseRow(
     if (person) people.push(person)
   }
 
-  const identifier = (column: BookColumn, options: { expectedDigits?: number } = {}): string | null => {
+  const identifier = (column: BookColumn, options: IdentifierOptions = {}): string | null => {
     const read = readIdentifier(COLUMN_LABELS[column], get(column), shown(column), options)
     if (read.warning) warnings.push(read.warning)
     return read.value
   }
-  const registrationNo = identifier("registrationNo", { expectedDigits: REGISTRATION_DIGITS })
+  const registrationNo = identifier("registrationNo", { expectedDigits: REGISTRATION_DIGITS, acceptSsmNumber: true })
   const oldRegistrationNo = identifier("oldRegistrationNo")
   const tin = identifier("tin")?.replace(/\s+/g, "").toUpperCase() ?? null
   const sstNo = identifier("sstNo")
@@ -828,10 +862,10 @@ function parseRow(
     outletName: blankToNull(cellText(get("outletName"))),
     expiryDate,
     term,
-    tier: licence.tier,
-    unknownTier: licence.unknown,
+    licence,
     priceMinor: "minor" in price ? price.minor : null,
     flags,
+    unknownStatus: unknownStatus ?? null,
     people,
     billing: {
       legalName: blankToNull(cellText(get("companyName")).replace(/\s+/g, " ")),
